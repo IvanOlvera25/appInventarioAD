@@ -193,9 +193,9 @@
                             <div class="col-md-6">
                                 <div class="card bg-light">
                                     <div class="card-body">
-                                        <!-- Opciones de Reciclaje: reciclable y reutilizable pueden ir juntas; "Es reciclado" va sola -->
-                                        <label class="form-label text-muted small">Opciones de Reciclaje ("Se puede reciclar" y
-                                            "Se puede reutilizar" pueden marcarse juntas; "Es reciclado" va sola):</label>
+                                        <!-- Opciones de Reciclaje: las tres son independientes y pueden coexistir -->
+                                        <label class="form-label text-muted small">Opciones de Reciclaje
+                                            (son independientes: puedes marcar las que apliquen, incluso las tres):</label>
 
                                         <div class="form-check form-switch mb-3" data-bs-toggle="tooltip"
                                             data-bs-placement="right"
@@ -531,22 +531,11 @@
         }
     }
 
-    // ---- Reciclable y reutilizable pueden ir juntas; "Es reciclado" excluye a las otras dos ----
-    function handleRecycleOption(checkbox) {
-        if (checkbox.checked) {
-            const reciclado = document.getElementById('is_recycled');
-            if (checkbox === reciclado) {
-                document.querySelectorAll('.recycle-option').forEach(cb => {
-                    if (cb !== checkbox) {
-                        cb.checked = false;
-                    }
-                });
-            } else {
-                reciclado.checked = false;
-            }
-        }
-
-        // Mostrar/ocultar selector de material origen
+    // Las tres opciones son independientes: un material puede ser reciclado,
+    // volver a reciclarse y además reutilizarse. Este manejador solo muestra u
+    // oculta el selector de material de origen, que únicamente aplica a
+    // "Es reciclado".
+    function handleRecycleOption() {
         const isRecycled = document.getElementById('is_recycled').checked;
         const container = document.getElementById('recycledFromContainer');
         container.style.display = isRecycled ? 'block' : 'none';
