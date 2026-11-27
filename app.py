@@ -9,6 +9,7 @@ from sqlalchemy.orm import joinedload, selectinload  # <— eager loading
 from flask_compress import Compress
 from flask_caching import Cache
 from datetime import datetime, timedelta, timezone, date
+import sys
 import pandas as pd
 import os
 import tempfile
@@ -1869,9 +1870,45 @@ def write_stocks_to_remote():
 # ============================================================
 SYNC_INTERVAL_MINUTES = 5  # Intervalo de sincronización en minutos
 
-def scheduled_sync():
+def claim_sync_slot(minutos=None):
+    """Reserva el turno de sincronización para este proceso.
+
+    Bajo WSGI la app corre en varios workers y cada uno levanta su propio
+    scheduler, así que sin esto la sincronización se ejecutaría N veces en
+    paralelo contra la base remota. El turno se reclama con un UPDATE
+    condicional sobre system_config: solo el worker cuya escritura afecta una
+    fila continúa; los demás se saltan ese ciclo.
+
+    Devuelve True si a este proceso le toca sincronizar.
+    """
+    minutos = minutos or SYNC_INTERVAL_MINUTES
+    ahora = now_mx()
+    limite = (ahora - timedelta(minutes=minutos)).strftime('%Y-%m-%d %H:%M:%S')
+    try:
+        with db.engine.connect() as conn:
+            conn.execute(text(
+                "INSERT IGNORE INTO `system_config` (`key`, `value`) "
+                "VALUES ('last_sync_at', '1970-01-01 00:00:00')"
+            ))
+            resultado = conn.execute(text(
+                "UPDATE `system_config` SET `value` = :ahora "
+                "WHERE `key` = 'last_sync_at' AND `value` <= :limite"
+            ), {"ahora": ahora.strftime('%Y-%m-%d %H:%M:%S'), "limite": limite})
+            conn.commit()
+            return getattr(resultado, 'rowcount', 0) > 0
+    except Exception as e:
+        # Si no se puede leer el candado, es preferible sincronizar a quedarse
+        # con datos viejos: el peor caso es repetir trabajo idempotente.
+        app.logger.warning(f"No se pudo reclamar el turno de sincronización: {e}")
+        return True
+
+
+def scheduled_sync(forzar=False):
     """Tarea programada para sincronización bidireccional COMPLETA"""
     with app.app_context():
+        if not forzar and not claim_sync_slot():
+            app.logger.debug("Sincronización omitida: otro proceso ya tomó el turno")
+            return
         try:
             now = now_mx().strftime('%Y-%m-%d %H:%M:%S')
             app.logger.info(f"🔄 [{now}] Ejecutando sincronización bidireccional...")
@@ -1911,8 +1948,8 @@ def scheduled_sync():
 # Inicializar scheduler (se activará en el bloque principal)
 scheduler = BackgroundScheduler()
 
-def start_scheduler():
-    """Inicia el scheduler de sincronización automática"""
+def start_scheduler(sync_inicial=True):
+    """Inicia el scheduler de sincronización automática."""
     if not scheduler.running:
         scheduler.add_job(
             func=scheduled_sync,
@@ -1925,14 +1962,29 @@ def start_scheduler():
         scheduler.start()
         app.logger.info(f"⏰ Scheduler iniciado - Sincronización cada {SYNC_INTERVAL_MINUTES} minutos")
 
-        # Ejecutar sincronización inicial
-        scheduled_sync()
+        if sync_inicial:
+            # Al arrancar se intenta una pasada; el candado decide si toca.
+            scheduled_sync()
 
 def stop_scheduler():
     """Detiene el scheduler al cerrar la aplicación"""
     if scheduler.running:
         scheduler.shutdown()
         app.logger.info("⏰ Scheduler detenido")
+
+
+# El scheduler se arrancaba solo dentro de `if __name__ == '__main__'`, así que
+# bajo WSGI (PythonAnywhere) nunca corría y la sincronización con la base remota
+# no ocurría nunca. Se arranca también al importar el módulo, salvo cuando se
+# ejecuta un comando de consola, donde no tiene sentido dejar hilos vivos.
+# claim_sync_slot() evita que varios workers sincronicen a la vez.
+if __name__ != '__main__' and not any(
+    arg in sys.argv for arg in ('init-db', 'seed-codes', 'sync', 'shell', 'db')
+):
+    try:
+        start_scheduler(sync_inicial=False)
+    except Exception as _e_sched:
+        print(f"  ⚠️ No se pudo iniciar el scheduler de sincronización: {_e_sched}")
 
 # Registrar función de limpieza al salir
 atexit.register(stop_scheduler)

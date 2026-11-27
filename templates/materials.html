@@ -45,6 +45,14 @@
               <button class="btn btn-info btn-sm" onclick="switchToConsumibles()">
                 <i class="fas fa-battery-half me-1"></i>Ver Consumibles
               </button>
+              {% if current_user.role == 'admin' %}
+              {# Fuerza la sincronización con el catálogo remoto sin esperar al ciclo #}
+              <button class="btn btn-outline-secondary btn-sm" id="btnSyncRemoto"
+                      onclick="sincronizarConRemoto()"
+                      title="Traer cambios del catálogo remoto y enviar los locales">
+                <i class="fas fa-rotate me-1"></i>Sincronizar ahora
+              </button>
+              {% endif %}
             </div>
             {% else %}
             <button class="btn btn-info btn-sm" onclick="switchToConsumibles()">
@@ -928,5 +936,27 @@
     document.body.appendChild(a); a.click(); a.remove();
     URL.revokeObjectURL(url);
   }
+
+    // ---- Sincronización manual con el catálogo remoto ----
+    async function sincronizarConRemoto() {
+        const btn = document.getElementById('btnSyncRemoto');
+        const original = btn.innerHTML;
+        btn.disabled = true;
+        btn.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i>Sincronizando...';
+        try {
+            const res = await fetch('/api/sync/full', { method: 'POST' });
+            const data = await res.json();
+            if (!data.success) throw new Error(data.message || 'No se pudo sincronizar');
+            const leidos = data.details?.materials_read || {};
+            alert(`Sincronización completada.\n` +
+                  `Materiales nuevos: ${leidos.synced ?? 0}\n` +
+                  `Materiales actualizados: ${leidos.updated ?? 0}`);
+            location.reload();
+        } catch (err) {
+            alert('Error al sincronizar: ' + err.message);
+            btn.disabled = false;
+            btn.innerHTML = original;
+        }
+    }
 </script>
 {% endblock %}
