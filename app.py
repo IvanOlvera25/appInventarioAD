@@ -23,6 +23,9 @@ import secrets  # <- si estás generando códigos de verificación
 from sqlalchemy import text
 from apscheduler.schedulers.background import BackgroundScheduler
 import atexit
+import hashlib
+import threading
+import time
 from project_report import read_project_report, read_fp_availability
 
 app = Flask(__name__)
@@ -1295,25 +1298,44 @@ def _remote_materials_map_by_code():
     return { str(m['id']).strip(): m for m in mats if m.get('id') is not None }
 
 def _hydrate_local_from_remote(local_material, remote_row):
-    """Sobrescribe campos 'autoridad' desde remoto en el material local"""
-    local_material.name = remote_row.get('material') or local_material.name
-    local_material.description = remote_row.get('descripcion') or ''
+    """Sobrescribe campos 'autoridad' desde remoto en el material local.
+
+    Devuelve True solo si algo cambió de verdad. Importa porque ahora la
+    sincronización corre dentro del request: si se tocara `updated_at` en todas
+    las filas, cada pasada mandaría un UPDATE por material (miles) en lugar de
+    los pocos que de verdad cambiaron.
+    """
+    nuevos = {}
+
+    nombre = (remote_row.get('material') or '').strip()
+    if nombre:
+        nuevos['name'] = nombre
+
+    nuevos['description'] = (remote_row.get('descripcion') or '').strip()
 
     # ✅ Manejo robusto de unidad
     unit = (remote_row.get('uni_simbolo') or '').strip()
     if unit:
-        local_material.unit = unit
+        nuevos['unit'] = unit
     elif not local_material.unit:
-        local_material.unit = 'unidad'
+        nuevos['unit'] = 'unidad'
 
     # ✅ Manejo robusto de categoría
     cat = (remote_row.get('categoria') or '').strip()
     if cat:
-        local_material.category = cat
+        nuevos['category'] = cat
 
-    # Actualizar timestamp
-    if hasattr(local_material, 'updated_at'):
+    cambios = False
+    for campo, valor in nuevos.items():
+        if getattr(local_material, campo, None) != valor:
+            setattr(local_material, campo, valor)
+            cambios = True
+
+    # El timestamp solo se mueve si hubo cambio real, para no ensuciar la fila.
+    if cambios and hasattr(local_material, 'updated_at'):
         local_material.updated_at = now_mx()
+
+    return cambios
 def sync_materials_from_remote():
     """Sincronizar materiales desde la base de datos remota con logging mejorado"""
     try:
@@ -1326,6 +1348,11 @@ def sync_materials_from_remote():
         # Obtener categorías válidas
         allowed_categories = _remote_categories_set()
         app.logger.info(f"📂 Categorías válidas: {allowed_categories}")
+
+        # Todo el catálogo local en un solo SELECT. Antes se consultaba material
+        # por material (~1,500 viajes a la base remota por pasada), lo que hacía
+        # imposible sincronizar dentro de un request sin colgar la página.
+        locales = {(m.code or '').strip(): m for m in Material.query.all()}
 
         synced_count = 0
         updated_count = 0
@@ -1357,15 +1384,15 @@ def sync_materials_from_remote():
                         app.logger.warning(f"⚠️  Material {code} sin unidad, usando default")
 
                 # Buscar si existe localmente
-                existing = Material.query.filter_by(code=code).first()
+                existing = locales.get(code)
 
                 if existing:
                     # Actualizar material existente
-                    _hydrate_local_from_remote(existing, r)
-                    updated_count += 1
+                    if _hydrate_local_from_remote(existing, r):
+                        updated_count += 1
 
-                    if idx < 5:
-                        app.logger.debug(f"✅ Actualizado: {code}")
+                        if idx < 5:
+                            app.logger.debug(f"✅ Actualizado: {code}")
                 else:
                     # Crear nuevo material
                     new_material = Material(
@@ -1383,6 +1410,9 @@ def sync_materials_from_remote():
                         can_reuse=True
                     )
                     db.session.add(new_material)
+                    # Si el remoto trajera el mismo código dos veces, la segunda
+                    # vuelta lo encuentra aquí en lugar de crear un duplicado.
+                    locales[code] = new_material
                     synced_count += 1
 
                     if idx < 5:
@@ -1447,6 +1477,9 @@ def sync_minmax_from_remote():
         not_found_count = 0
         errors = []
 
+        # Catálogo local completo en un solo SELECT (igual que arriba).
+        locales = {(m.code or '').strip(): m for m in Material.query.all()}
+
         for record in remote_minmax:
             try:
                 mat_id = record.get('id')
@@ -1457,16 +1490,19 @@ def sync_minmax_from_remote():
                     continue
 
                 # Buscar el material local por código
-                local_material = Material.query.filter_by(code=mat_id).first()
+                local_material = locales.get(mat_id)
 
                 if local_material:
-                    # Actualizar min/max
-                    local_material.min_stock = minimo
-                    local_material.max_stock = maximo
-                    updated_count += 1
+                    # Solo se escribe lo que cambió: una pasada sin novedades no
+                    # debe generar miles de UPDATE dentro del request.
+                    if (local_material.min_stock != minimo
+                            or local_material.max_stock != maximo):
+                        local_material.min_stock = minimo
+                        local_material.max_stock = maximo
+                        updated_count += 1
 
-                    if updated_count <= 5:
-                        app.logger.debug(f"✅ Actualizado {mat_id}: min={minimo}, max={maximo}")
+                        if updated_count <= 5:
+                            app.logger.debug(f"✅ Actualizado {mat_id}: min={minimo}, max={maximo}")
                 else:
                     not_found_count += 1
                     if not_found_count <= 5:
@@ -1866,6 +1902,201 @@ def write_stocks_to_remote():
 
 
 # ============================================================
+# SINCRONIZACIÓN SÍNCRONA (en el mismo request, sin esperar al reloj)
+# ============================================================
+# El scheduler de más abajo corre cada SYNC_INTERVAL_MINUTES, así que un cambio
+# hecho directo en AD17_Materiales podía tardar hasta 5 minutos en aparecer en
+# la app. Esto lo vuelve inmediato: antes de responder una página se le pregunta
+# a la base remota si el catálogo cambió y, si cambió, se sincroniza ahí mismo.
+#
+# El costo de un request normal es prácticamente cero: la pregunta es una sola
+# consulta de agregados (no trae filas) y encima solo se hace una vez cada
+# CATALOG_CHECK_SECONDS por proceso. La sincronización completa se paga nada
+# más cuando del otro lado cambió algo de verdad.
+
+# Cada cuánto se le vuelve a preguntar a la remota. Con 3 segundos basta para
+# que una recarga manual siempre traiga lo último, y alcanza para no repetir la
+# consulta cuando varios usuarios cargan páginas al mismo tiempo. Se puede
+# subir por entorno si algún día la remota se pone lenta.
+CATALOG_CHECK_SECONDS = int(os.environ.get('AD17_CATALOG_CHECK_SECONDS', '3'))
+
+_catalog_lock = threading.Lock()
+_catalog_state = {'checked_at': None}
+
+
+def get_config_value(clave):
+    """Lee un valor de system_config con su propia conexión.
+
+    A propósito no usa db.session: esto corre en before_request y no debe
+    arrastrar ni ensuciar la sesión de la vista que viene después.
+    """
+    try:
+        with db.engine.connect() as conn:
+            fila = conn.execute(
+                text("SELECT `value` FROM `system_config` WHERE `key` = :clave"),
+                {"clave": clave},
+            ).fetchone()
+            return fila[0] if fila else None
+    except Exception as e:
+        app.logger.warning(f"No se pudo leer system_config[{clave}]: {e}")
+        return None
+
+
+def set_config_value(clave, valor):
+    """Guarda (o actualiza) un valor en system_config con su propia conexión."""
+    try:
+        with db.engine.connect() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO `system_config` (`key`, `value`, `updated_at`) "
+                    "VALUES (:clave, :valor, :ahora) "
+                    "ON DUPLICATE KEY UPDATE `value` = :valor, `updated_at` = :ahora"
+                ),
+                {
+                    "clave": clave,
+                    "valor": valor,
+                    "ahora": now_mx().strftime('%Y-%m-%d %H:%M:%S'),
+                },
+            )
+            conn.commit()
+            return True
+    except Exception as e:
+        app.logger.warning(f"No se pudo guardar system_config[{clave}]: {e}")
+        return False
+
+
+def remote_catalog_fingerprint():
+    """Huella del catálogo remoto: cambia si allá cambió algo.
+
+    Es una sola consulta de agregados sobre las tablas que alimentan el
+    catálogo, así que es barata aunque haya miles de materiales porque no trae
+    ninguna fila:
+
+      - ID: altas, bajas y habilitado/deshabilitado
+      - Datos: cada edición inserta un regID nuevo, así que MAX(regID) la delata
+      - registro_materiales: mínimos y máximos
+      - Categoria: el catálogo de categorías
+
+    Devuelve None si no se pudo calcular. En ese caso se deja el trabajo al
+    scheduler, en lugar de sincronizar a ciegas en cada request.
+    """
+    consulta = """
+        SELECT
+          (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(`timestamp`), ''), ':',
+                         COALESCE(SUM(CASE WHEN habilitado = TRUE THEN 1 ELSE 0 END), 0))
+             FROM AD17_Materiales.ID)                   AS ids,
+          (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(regID), 0), ':',
+                         COALESCE(MAX(`timestamp`), ''))
+             FROM AD17_Materiales.Datos)                AS datos,
+          (SELECT CONCAT(COUNT(*), ':', COALESCE(SUM(minimo), 0), ':',
+                         COALESCE(SUM(maximo), 0))
+             FROM AD17_Materiales.registro_materiales)  AS minmax,
+          (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(regID), 0))
+             FROM AD17_Materiales.Categoria)            AS categorias
+    """
+    try:
+        with remote_db.get_connection(database="AD17_Materiales") as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(consulta)
+                fila = cursor.fetchone() or {}
+    except Exception as e:
+        app.logger.warning(f"No se pudo calcular la huella del catálogo remoto: {e}")
+        return None
+
+    crudo = '|'.join(
+        str(fila.get(col) or '') for col in ('ids', 'datos', 'minmax', 'categorias')
+    )
+    if not crudo.strip('|'):
+        return None
+    return hashlib.sha1(crudo.encode('utf-8')).hexdigest()
+
+
+def ensure_catalog_fresh(forzar=False):
+    """Deja el catálogo local al día antes de seguir, si hace falta.
+
+    Devuelve un dict con lo que hizo. Nunca lanza: si la base remota no
+    responde, la app sigue sirviendo lo que ya tiene.
+    """
+    if forzar:
+        _catalog_lock.acquire()
+    else:
+        ultimo = _catalog_state.get('checked_at')
+        if ultimo is not None and (time.monotonic() - ultimo) < CATALOG_CHECK_SECONDS:
+            return {'revisado': False, 'motivo': 'dentro de la ventana'}
+        # Si otro hilo del proceso ya está revisando, este sigue de largo con lo
+        # que hay en lugar de formarse detrás del candado.
+        if not _catalog_lock.acquire(blocking=False):
+            return {'revisado': False, 'motivo': 'otro hilo revisando'}
+
+    try:
+        # Se marca antes de trabajar: si la remota falla o tarda, el siguiente
+        # request no vuelve a intentarlo de inmediato.
+        _catalog_state['checked_at'] = time.monotonic()
+
+        huella = remote_catalog_fingerprint()
+        if huella is None:
+            return {'revisado': True, 'motivo': 'huella no disponible'}
+
+        if not forzar and huella == get_config_value('remote_catalog_fingerprint'):
+            return {'revisado': True, 'cambios': False}
+
+        app.logger.info("🔄 El catálogo remoto cambió: sincronizando antes de responder")
+        materiales = sync_materials_from_remote()
+        minmax = sync_minmax_from_remote()
+
+        # La huella se sella solo si la lectura salió bien; si falló, el
+        # siguiente request lo vuelve a intentar en lugar de darlo por hecho.
+        if materiales.get('success'):
+            set_config_value('remote_catalog_fingerprint', huella)
+
+        return {
+            'revisado': True,
+            'cambios': True,
+            'materiales': materiales,
+            'minmax': minmax,
+        }
+    except Exception as e:
+        try:
+            db.session.rollback()
+        except Exception:
+            pass
+        app.logger.error(f"Error en la sincronización bajo demanda: {e}")
+        return {'revisado': True, 'error': str(e)}
+    finally:
+        _catalog_state['checked_at'] = time.monotonic()
+        _catalog_lock.release()
+
+
+@app.before_request
+def sincronizar_catalogo_en_el_request():
+    """Trae los cambios del catálogo remoto antes de responder cada página.
+
+    Se salta lo que no mira el catálogo: estáticos, POSTs y los endpoints de API
+    que las pantallas consultan en bucle (esos se apoyan en la revisión que ya
+    hizo la carga de la página).
+    """
+    if request.method != 'GET':
+        return
+    if request.endpoint in (None, 'static'):
+        return
+    if request.path.startswith(('/static/', '/api/', '/uploads/', '/favicon')):
+        return
+
+    try:
+        autenticado = bool(current_user.is_authenticated)
+    except Exception:
+        # Si no se puede saber, es preferible sincronizar que servir datos viejos.
+        autenticado = True
+    if not autenticado:
+        return
+
+    try:
+        ensure_catalog_fresh()
+    except Exception as e:
+        app.logger.warning(f"Sincronización bajo demanda omitida: {e}")
+
+
+# ============================================================
 # SINCRONIZACIÓN AUTOMÁTICA PROGRAMADA
 # ============================================================
 SYNC_INTERVAL_MINUTES = 5  # Intervalo de sincronización en minutos
@@ -1938,6 +2169,13 @@ def scheduled_sync(forzar=False):
             result_write_minmax = write_minmax_to_remote()
             if result_write_minmax['success']:
                 app.logger.info(f"      Min/Max: {result_write_minmax['updated']} escritos")
+
+            # Escribir local → remoto cambia el catálogo remoto. Se vuelve a
+            # sellar la huella: sin esto el siguiente request creería que
+            # alguien editó la base a mano y repetiría la pasada completa.
+            huella = remote_catalog_fingerprint()
+            if huella:
+                set_config_value('remote_catalog_fingerprint', huella)
 
             app.logger.info(f"✅ [{now}] Sincronización bidireccional completada")
 
@@ -2229,6 +2467,12 @@ def api_full_sync():
     results['materials_write'] = write_materials_to_remote()
     results['minmax_write'] = write_minmax_to_remote()
     results['stocks_write'] = write_stocks_to_remote()
+
+    # Se resella la huella para que la revisión por request no repita de inmediato
+    # el trabajo que este botón acaba de hacer.
+    huella = remote_catalog_fingerprint()
+    if huella:
+        set_config_value('remote_catalog_fingerprint', huella)
 
     return jsonify({
         'success': True,

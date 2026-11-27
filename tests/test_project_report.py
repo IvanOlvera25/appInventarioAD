@@ -66,7 +66,9 @@ class ProjectReportTests(unittest.TestCase):
     def test_empty_results_and_parameterized_fp(self):
         engine, _, cursor = self.read([(['id'], []), (['area'], []), None])
         fp = "x'); DROP TABLE project; --"
-        self.assertEqual(read_project_report(engine, fp), {'requests': [], 'materials': []})
+        # El SP devuelve tres resultsets; el tercero es la disponibilidad.
+        self.assertEqual(read_project_report(engine, fp),
+                         {'requests': [], 'materials': [], 'availability': []})
         self.assertEqual(cursor.executed, ('CALL sp_resumen_fp(%s)', (fp,)))
 
     def test_invalid_procedure_result_does_not_silently_show_empty_report(self):
