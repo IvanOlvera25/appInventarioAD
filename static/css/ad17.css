@@ -29,7 +29,8 @@
 * { margin: 0; padding: 0; box-sizing: border-box; }
 
 body {
-    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+    /* La letra propia de cada sistema: San Francisco en Mac y iPhone, Segoe UI en Windows. */
+    font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
     background-color: var(--light-bg);
     overflow-x: hidden;
 }
@@ -75,7 +76,7 @@ body {
     width: var(--sidebar-collapsed); min-width: var(--sidebar-collapsed);
     display: flex; justify-content: center; align-items: center; font-size: 1.05rem;
 }
-.sidebar .nav-link .texto { overflow: hidden; text-overflow: ellipsis; opacity: 0; transition: opacity .2s; font-size: .9rem; margin-left: -.35rem; }
+.sidebar .nav-link .texto { overflow: hidden; text-overflow: ellipsis; opacity: 0; transition: opacity .2s; font-size: .875rem; margin-left: -.75rem; }
 .sidebar.expanded .nav-link .texto { opacity: 1; }
 .sidebar .section-header {
     padding: .9rem 0 .35rem 1.6rem; font-size: .68rem; letter-spacing: .08em; font-weight: 600;
@@ -83,7 +84,7 @@ body {
 }
 .sidebar.expanded .section-header { display: block; }
 .sidebar .contador {
-    flex: none; margin-left: auto; margin-right: .6rem; min-width: 24px; padding: .1rem .45rem; border-radius: 99px;
+    flex: none; margin-left: auto; margin-right: .4rem; min-width: 24px; padding: .1rem .4rem; border-radius: 99px;
     background: rgba(255, 255, 255, .16); color: #fff; font-size: .7rem; font-weight: 700; text-align: center;
 }
 .sidebar .nav-link.active .contador { background: var(--primary-color); }

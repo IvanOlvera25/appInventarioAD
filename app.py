@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone, date
 import sys
 import pandas as pd
 import os
+import re
 import tempfile
 import pymysql
 import pymysql.cursors
@@ -605,6 +606,7 @@ cache = Cache(app)  # Cache en memoria
 login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = 'login'
+login_manager.login_message = None   # la pantalla de acceso ya dice qué hacer
 
 def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
@@ -2876,32 +2878,24 @@ def dashboard():
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if request.method == 'POST':
-        username      = request.form.get('username', '').strip()
-        password      = request.form.get('password', '').strip()
-        selected_role = request.form.get('selected_role', '').strip().lower()  # viene del modal (opcional)
+        username = request.form.get('username', '').strip()
+        password = request.form.get('password', '').strip()
 
         if not username or not password:
-            flash('Usuario y contraseña son requeridos.', 'danger')
-            return redirect(url_for('login'))
+            flash('Escribe tu usuario y tu contraseña.', 'danger')
+            return render_template('login.html', usuario=username)
 
         user = User.query.filter_by(username=username).first()
         if not user or not check_password_hash(user.password_hash, password):
-            flash('Usuario o contraseña inválidos.', 'danger')
-            return redirect(url_for('login'))
-
-        # Si el modal trae un rol y no coincide, lo dejamos entrar igual pero avisamos.
-        if selected_role and selected_role != (user.role or '').lower():
-            flash(
-                f'Ingresaste como {user.role_label}. (El perfil elegido en la tarjeta era '
-                f'"{ROLE_LABELS.get(selected_role, selected_role)}")',
-                'info'
-            )
+            flash('El usuario o la contraseña no son correctos.', 'danger')
+            return render_template('login.html', usuario=username)
 
         login_user(user)
         flash(f'¡Bienvenido, {user.username}!', 'success')
         return redirect(url_for('dashboard'))
 
-    # GET: mostrar login
+    if current_user.is_authenticated:
+        return redirect(url_for('dashboard'))
     return render_template('login.html')
 
 @app.route('/logout')
@@ -8661,21 +8655,19 @@ def register():
         username      = request.form.get('username', '').strip()
         email         = request.form.get('email', '').strip().lower()
         password      = request.form.get('password', '').strip()
-        selected_role = request.form.get('selected_role', '').strip().lower()
         code_input    = request.form.get('code', '').strip()
         employee_id   = request.form.get('employee_id', type=int)
 
         # Validaciones base
         if not username or not email or not password or not code_input:
             flash('Todos los campos son obligatorios.', 'danger')
-            return redirect(url_for('register'))
+            return render_template('register.html', datos=request.form)
 
         if not employee_id:
             flash('Debes seleccionar tu nombre de la lista de empleados activos.', 'danger')
-            return redirect(url_for('register'))
+            return render_template('register.html', datos=request.form)
 
-        # Reconstruir código completo
-        full_code = _normalize_full_code(selected_role, code_input)
+        full_code = _codigo_completo(code_input)
 
         # 1) Intentar validar contra los códigos fijos (permanentes)
         role_from_code = VALID_CODES.get(full_code)
@@ -8691,22 +8683,22 @@ def register():
             if db_code_record:
                 if db_code_record.expires_at and db_code_record.expires_at < now_mx():
                     flash('El código de verificación ha expirado. Solicita uno nuevo al administrador.', 'danger')
-                    return redirect(url_for('register'))
+                    return render_template('register.html', datos=request.form)
                 role_from_code = db_code_record.role
 
         if not role_from_code:
-            flash('Código de verificación inválido.', 'danger')
-            return redirect(url_for('register'))
+            flash('Ese código no es válido. Escríbelo completo, con sus tres letras iniciales.', 'danger')
+            return render_template('register.html', datos=request.form)
 
         # Prevenir duplicados de username/email
         if User.query.filter((User.username == username) | (User.email == email)).first():
             flash('El usuario o correo ya existe.', 'warning')
-            return redirect(url_for('register'))
+            return render_template('register.html', datos=request.form)
 
         # Verificar que el empleado no esté ya asociado a otra cuenta
         if User.query.filter_by(employee_id=employee_id).first():
             flash('Este empleado ya tiene una cuenta registrada en el sistema.', 'danger')
-            return redirect(url_for('register'))
+            return render_template('register.html', datos=request.form)
 
         # Obtener nombre del empleado desde BD remota
         empleado = remote_db.get_empleado_by_id(employee_id)
@@ -8733,19 +8725,11 @@ def register():
 
         db.session.commit()
 
-        emp_display = f' ({employee_name})' if employee_name else ''
-        if selected_role and selected_role != role_from_code:
-            flash(
-                f'Usuario "{username}"{emp_display} creado como {role_from_code}. '
-                f'(El código no corresponde al rol seleccionado).',
-                'warning'
-            )
-        else:
-            flash(f'Usuario "{username}"{emp_display} creado exitosamente como {role_from_code}.', 'success')
-
+        flash(f'Cuenta creada con el perfil {new_user.role_label}. Ya puedes entrar con el usuario "{username}".', 'success')
         return redirect(url_for('login'))
 
-    # GET: mostrar formulario
+    if current_user.is_authenticated:
+        return redirect(url_for('dashboard'))
     return render_template('register.html')
 
 # Códigos permanentes. Si se agrega un rol hay que darlo de alta aquí y en
@@ -8762,24 +8746,15 @@ VALID_CODES = {
     "COM-6F025F": "ejecutivo_compras",
 }
 
-# Mapa para reconstruir el código desde el rol elegido en el modal
+# Letras con que empieza el código de cada perfil
 ROLE_PREFIX = {"requisitador": "REQ", "almacenista": "ALM", "admin": "ADM",
                "jefe_area": "JEF", "auditor": "AUD", "almacenista_admin": "ALA",
                "ejecutivo_compras": "COM"}
 
-def _normalize_full_code(selected_role: str, code_input: str) -> str:
-    """
-    Tus templates de registro envían:
-      - selected_role = 'requisitador' | 'almacenista' | 'admin'
-      - code = 'XXXXXX' (solo sufijo)
-    Si el usuario pegó el código completo, lo respetamos.
-    Si solo dio sufijo, lo completamos con el prefijo del rol.
-    """
-    c = (code_input or "").strip().upper()
-    if "-" in c and len(c) >= 4:
-        return c  # ya viene completo (p.e. REQ-AB12CD)
-    prefix = ROLE_PREFIX.get((selected_role or "").strip().lower(), "").upper()
-    return f"{prefix}-{c}" if prefix and c else c
+def _codigo_completo(texto):
+    """'req ab12cd' o 'REQAB12CD' → 'REQ-AB12CD'."""
+    c = re.sub(r'[^A-Z0-9]', '', (texto or '').upper())
+    return f'{c[:3]}-{c[3:]}' if c[:3] in ROLE_PREFIX.values() else c
 
 @app.route('/admin/verification-codes', methods=['GET','POST'])
 @login_required

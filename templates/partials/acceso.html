@@ -1,0 +1,32 @@
+{# Marco compartido de Iniciar sesión y Crear cuenta: panel de marca y formulario. #}
+{% extends "base.html" %}
+
+{% block head %}<link rel="stylesheet" href="{{ estatico('css/acceso.css') }}">{% endblock %}
+
+{% block login_content %}
+<div class="acceso">
+    <aside class="acceso-panel">
+        <div class="acceso-marca">
+            <svg viewBox="106 86 300 340" aria-hidden="true">
+                <path fill="#ff9068" d="M106 168 256 86l150 82-150 82z"/>
+                <path fill="#ff6b35" d="m106 186 136 75v165l-136-78z"/>
+                <path fill="#df521e" d="m406 186-136 75v165l136-78z"/>
+            </svg>
+            <div><strong>AD Solutions</strong><span>Inventario</span></div>
+        </div>
+        <p class="acceso-lema">Almacén, requisiciones y compras por proyecto.</p>
+        <img class="acceso-dibujo" src="{{ estatico('img/almacen.svg') }}" alt="" width="1320" height="1036">
+    </aside>
+    <main class="acceso-forma">
+        <div class="acceso-caja">
+            <h1>{% block encabezado %}{% endblock %}</h1>
+            {% block intro %}{% endblock %}
+            {% for categoria, mensaje in get_flashed_messages(with_categories=true) %}
+            <div class="acceso-aviso {{ categoria }}" role="{{ 'alert' if categoria == 'danger' else 'status' }}">{{ mensaje }}</div>
+            {% endfor %}
+            {% block formulario %}{% endblock %}
+        </div>
+    </main>
+</div>
+<script src="{{ estatico('js/acceso.js') }}"></script>
+{% endblock %}
