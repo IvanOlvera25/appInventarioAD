@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% import "partials/adquisiciones.html" as aq %}
+{% block title %}Cotizaciones - AD SOLUTIONS{% endblock %}
+{% block page_title %}Cotizaciones{% endblock %}
+
+{% block content %}
+<div class="aq" id="cotizaciones">
+    <div class="aq-kpis" data-kpis></div>
+    <div class="aq-botones">
+        <button type="button" class="btn btn-exportar" data-exportar><i class="fas fa-file-excel me-1"></i>Exportar</button>
+        {% if has_perm('quotes_capture') %}<button type="button" class="btn btn-primary" id="nuevaCotizacion"><i class="fas fa-plus me-1"></i>Nueva cotización</button>{% endif %}
+    </div>
+    <div class="aq-panel">
+        {{ aq.pestanas([('todas', 'Todas'), ('auditables', 'Auditables'), ('no_auditables', 'No auditables'), ('eliminadas', 'Eliminadas')]) }}
+        <div class="aq-filtros">
+            {{ aq.buscar('Buscar folio, FP, cliente, proyecto, entregable o quien la hizo') }}
+            <select class="form-select" data-filtro="autor" aria-label="Autor">
+                <option value="">Autor: todos</option>
+                {% for id, nombre in autores %}<option value="{{ id }}">{{ nombre }}</option>{% endfor %}
+            </select>
+            {{ aq.filtro('orden', 'Ordenar', [('recientes', 'Más recientes'), ('antiguas', 'Más antiguas'), ('subtotal', 'Mayor subtotal')]) }}
+        </div>
+        <div data-lista></div>
+        <div data-paginas></div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>window.PAGINA = { areas: {{ areas|tojson }}, crear: {{ has_perm('quotes_capture')|tojson }} };</script>
+<script src="{{ estatico('js/cotizaciones.js') }}"></script>
+{% endblock %}

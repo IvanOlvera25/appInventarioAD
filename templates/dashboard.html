@@ -235,6 +235,7 @@
 <div class="row mt-2 mb-4">
   <div class="col-12">
     <div class="row g-3">
+      {% if has_perm('create_requisition') %}
       <div class="col-md-3">
         <a href="{{ url_for('new_request') }}" class="quick-btn text-primary">
           <i class="fas fa-plus-circle"></i>
@@ -244,7 +245,8 @@
           </div>
         </a>
       </div>
-      {% if current_user.role != 'requisitador' %}
+      {% endif %}
+      {% if has_perm('manage_materials') %}
       <div class="col-md-3">
         <a href="{{ url_for('add_material') }}" class="quick-btn text-success">
           <i class="fas fa-box"></i>
@@ -264,7 +266,7 @@
           </div>
         </a>
       </div>
-      {% if current_user.role != 'requisitador' or current_user.is_leader %}
+      {% if current_user.role not in ('requisitador', 'auditor') or current_user.is_leader %}
       <div class="col-md-3">
         <a href="{{ url_for('reports') }}" class="quick-btn text-warning">
           <i class="fas fa-chart-bar"></i>

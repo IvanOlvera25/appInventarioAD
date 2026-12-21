@@ -17,7 +17,7 @@ import pymysql
 import pymysql.cursors
 from contextlib import contextmanager
 from utils import now_mx, today_mx
-from models import db, User, Project, Material, FabricRoll, Request, RequestItem, ProjectSummary, StockMovement, PurchaseRequest, VerificationCode, Department, Category, Unit, SystemAlert, AuditLog, SystemConfig, WarehouseLocation, Tool, ToolLoan, ToolRepair, ToolReservation, PurchaseStatus, ItemChangeRequest
+from models import db, User, Project, Material, FabricRoll, Request, RequestItem, ProjectSummary, StockMovement, PurchaseRequest, VerificationCode, Department, Category, Unit, SystemAlert, AuditLog, SystemConfig, WarehouseLocation, Tool, ToolLoan, ToolRepair, ToolReservation, ItemChangeRequest
 from functools import wraps
 import secrets  # <- si estás generando códigos de verificación
 from sqlalchemy import text
@@ -27,6 +27,15 @@ import hashlib
 import threading
 import time
 from project_report import read_project_report, read_fp_availability
+from permisos import (ROLE_LABELS, ROLE_PERMISSIONS, ROLES_REQUISITADOR, STAFF_ROLES, has_perm, requiere,
+                      sin_permiso)
+import adquisiciones
+from sqlalchemy.exc import OperationalError
+from adquisiciones import costeo, notificaciones, ordenes, solicitudes
+from adquisiciones.comun import sin_candados, transaccion_nueva
+from adquisiciones.comun import Rechazo
+from adquisiciones.costos_material import historial
+from adquisiciones.esquema import preparar_base
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = 'tu-clave-secreta-aqui'
@@ -582,6 +591,13 @@ with app.app_context():
             _conn4.commit()
     except Exception as _e4:
         print(f"  ⚠️ Catálogo de departamentos: {_e4}")
+
+    # -- Proceso de adquisición: tablas, columnas y capas de costo --
+    # Cada paso va en su propia transacción; ver adquisiciones/esquema.py.
+    try:
+        preparar_base(db.engine)
+    except Exception as _e5:
+        print(f"  ⚠️ Proceso de adquisición: {_e5}")
 # ===== FIN MIGRACIONES CRÍTICAS TEMPRANAS =====
 
 Compress(app)   # Compresión automática de respuestas HTML/JSON
@@ -926,50 +942,39 @@ def safe_init_db():
 
 
 def create_system_alert(alert_type, message, severity='info', target_user_id=None, request_id=None):
-    """Helper para crear alertas del sistema persistentes.
-    Si target_user_id es None, la alerta es visible para todos los usuarios.
+    """Crea una alerta del sistema dentro de la transacción en curso.
+
+    Si target_user_id es None, la alerta es visible para todos los usuarios. Con
+    destinatario también le llega a su campana de notificaciones. No hace commit:
+    lo hace quien llama, para que la alerta y el cambio que la originó se guarden
+    o se deshagan juntos.
     """
-    try:
-        alert = SystemAlert(
-            alert_type=alert_type,
-            message=message,
-            severity=severity,
-            target_user_id=target_user_id,
-            request_id=request_id,
-            created_at=now_mx()
-        )
-        db.session.add(alert)
-        db.session.commit()
-    except Exception as e:
-        db.session.rollback()
-        print(f"⚠️ Error creando alerta del sistema: {e}")
+    _guardar_alertas(alert_type, message, severity, [target_user_id], request_id)
 
 
 def notify_leaders(department, alert_type, message, severity='info', request_id=None):
-    """Envia una alerta a todos los lideres del departamento dado.
-    Si department es None o no hay lideres, no hace nada.
-    Se invoca ADEMAS de create_system_alert para el autor de la req.
+    """Envía una alerta a todos los líderes del departamento dado.
+    Se invoca ADEMÁS de create_system_alert para el autor de la requisición.
     """
+    if not department:
+        return
+    lideres = User.query.filter(User.is_leader == True, User.department == department).all()
+    _guardar_alertas(alert_type, message, severity, [u.id for u in lideres], request_id)
+
+
+def _guardar_alertas(alert_type, message, severity, destinatarios, request_id):
     try:
-        leaders = User.query.filter(
-            User.is_leader == True,
-            User.department == department
-        ).all()
-        for leader in leaders:
-            alert = SystemAlert(
-                alert_type=alert_type,
-                message=message,
-                severity=severity,
-                target_user_id=leader.id,
-                request_id=request_id,
-                created_at=now_mx()
-            )
-            db.session.add(alert)
-        if leaders:
-            db.session.commit()
+        with db.session.begin_nested():   # si falla la alerta, no se lleva el cambio principal
+            for destinatario in destinatarios:
+                db.session.add(SystemAlert(alert_type=alert_type, message=message, severity=severity,
+                                           target_user_id=destinatario, request_id=request_id,
+                                           created_at=now_mx()))
+            autor = current_user.id if current_user and current_user.is_authenticated else None
+            notificaciones.avisar([d for d in destinatarios if d], alert_type, message, severidad=severity,
+                                  url=f'/requests/{request_id}/edit' if request_id else None,
+                                  contexto=('request', request_id), excepto=autor)
     except Exception as e:
-        db.session.rollback()
-        print(f"⚠️ Error notificando lideres [{department}]: {e}")
+        app.logger.error(f'No se pudo guardar la alerta {alert_type}: {e}')
 
 
 def log_change(table_name, record_id, action, changed_fields=None, notes=None):
@@ -1784,6 +1789,7 @@ def write_stocks_to_remote():
         synced = 0
         updated = 0
         errors = []
+        valores = costeo.valor_inventario()
 
         conn = pymysql.connect(**connection_params)
         try:
@@ -1809,7 +1815,7 @@ def write_stocks_to_remote():
                             status = 'ok'
 
                         # Calcular valor total
-                        total_value = mat.current_stock * (mat.unit_cost or 0)
+                        total_value = valores.get(mat.id, 0)
 
                         # Verificar si ya existe registro para este material
                         cursor.execute(
@@ -1973,9 +1979,10 @@ def remote_catalog_fingerprint():
     ninguna fila:
 
       - ID: altas, bajas y habilitado/deshabilitado
-      - Datos: cada edición inserta un regID nuevo, así que MAX(regID) la delata
+      - Datos: cada edición de la app inserta un regID nuevo, pero en la base también
+        se corrigen filas en su lugar, así que se suma el contenido de todas
       - registro_materiales: mínimos y máximos
-      - Categoria: el catálogo de categorías
+      - Categoria y Unidades: sus nombres
 
     Devuelve None si no se pudo calcular. En ese caso se deja el trabajo al
     scheduler, en lugar de sincronizar a ciegas en cada request.
@@ -1986,13 +1993,16 @@ def remote_catalog_fingerprint():
                          COALESCE(SUM(CASE WHEN habilitado = TRUE THEN 1 ELSE 0 END), 0))
              FROM AD17_Materiales.ID)                   AS ids,
           (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(regID), 0), ':',
-                         COALESCE(MAX(`timestamp`), ''))
+                         COALESCE(MAX(`timestamp`), ''), ':',
+                         COALESCE(SUM(CRC32(CONCAT_WS('|', regID, matID, nombre, descripcion,
+                                                      categoria, unidad))), 0))
              FROM AD17_Materiales.Datos)                AS datos,
-          (SELECT CONCAT(COUNT(*), ':', COALESCE(SUM(minimo), 0), ':',
-                         COALESCE(SUM(maximo), 0))
+          (SELECT CONCAT(COUNT(*), ':', COALESCE(SUM(CRC32(CONCAT_WS('|', id, minimo, maximo))), 0))
              FROM AD17_Materiales.registro_materiales)  AS minmax,
-          (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(regID), 0))
-             FROM AD17_Materiales.Categoria)            AS categorias
+          (SELECT CONCAT(COUNT(*), ':', COALESCE(SUM(CRC32(CONCAT_WS('|', regID, categoria, habilitado))), 0))
+             FROM AD17_Materiales.Categoria)            AS categorias,
+          (SELECT CONCAT(COUNT(*), ':', COALESCE(SUM(CRC32(CONCAT_WS('|', regID, unidad, singular))), 0))
+             FROM AD17_General.Unidades)                AS unidades
     """
     try:
         with remote_db.get_connection(database="AD17_Materiales") as conn:
@@ -2004,7 +2014,7 @@ def remote_catalog_fingerprint():
         return None
 
     crudo = '|'.join(
-        str(fila.get(col) or '') for col in ('ids', 'datos', 'minmax', 'categorias')
+        str(fila.get(col) or '') for col in ('ids', 'datos', 'minmax', 'categorias', 'unidades')
     )
     if not crudo.strip('|'):
         return None
@@ -2065,6 +2075,14 @@ def ensure_catalog_fresh(forzar=False):
     finally:
         _catalog_state['checked_at'] = time.monotonic()
         _catalog_lock.release()
+
+
+@app.before_request
+def operaciones_al_dia():
+    """Requisiciones y movimientos validan contra lo último que guardaron los demás."""
+    if request.method != 'GET' and request.path.startswith(
+            ('/api/request', '/api/stock/', '/api/fabric-rolls', '/api/consumibles')):
+        transaccion_nueva()
 
 
 @app.before_request
@@ -2182,6 +2200,18 @@ def scheduled_sync(forzar=False):
         except Exception as e:
             app.logger.error(f"❌ Error en sincronización automática: {str(e)}")
 
+        # Proceso de adquisición. Cada tarea va aparte para que un fallo no
+        # detenga a las demás. De Proyectos y Pagos solo se lee.
+        from adquisiciones.costos_material import aplicar_costos
+        from adquisiciones.proveedores import importar_de_pagos
+        from adquisiciones.proyectos import sincronizar_responsables
+        for tarea in (sincronizar_responsables, importar_de_pagos, aplicar_costos, costeo.conciliar_todo):
+            try:
+                tarea()
+            except Exception as e:
+                db.session.rollback()
+                app.logger.error(f"❌ {tarea.__name__}: {e}")
+
 
 # Inicializar scheduler (se activará en el bloque principal)
 scheduler = BackgroundScheduler()
@@ -2227,39 +2257,7 @@ if __name__ != '__main__' and not any(
 # Registrar función de limpieza al salir
 atexit.register(stop_scheduler)
 
-# --- Mapa de permisos por rol ---
-ROLE_PERMISSIONS = {
-    'requisitador': {
-        'view_inventory', 'create_requisition', 'list_requisitions',
-        'view_project_deliveries', 'view_movements_readonly',
-        'view_tools', 'reserve_tools'
-    },
-    'almacenista': {
-        'view_inventory', 'create_requisition', 'list_requisitions',
-        'view_project_deliveries', 'view_movements_readonly',
-        'register_movements', 'view_material_usage_charts',
-        'view_tools', 'reserve_tools', 'manage_tools'
-    },
-    # Jefe de Área: solo consulta, acotada al área que tiene asignada. No
-    # registra movimientos ni requisiciones; sí aparta herramienta para su área.
-    'jefe_area': {
-        'view_project_deliveries', 'view_movements_readonly',
-        'view_tools', 'reserve_tools'
-    },
-    'admin': {
-        '*', 'view_inventory', 'create_requisition', 'list_requisitions',
-        'view_project_deliveries', 'view_movements_readonly',
-        'register_movements', 'view_material_usage_charts',
-        'view_costs', 'edit_records', 'edit_materials', 'delete_movement',
-        'view_tools', 'reserve_tools', 'manage_tools', 'delete_tools'
-    }
-}
-
-def has_perm(user, perm):
-    if not user.is_authenticated:
-        return False
-    perms = ROLE_PERMISSIONS.get(user.role, set())
-    return '*' in perms or perm in perms
+# El mapa de permisos por rol vive en permisos.py.
 
 def available_areas():
     """Áreas a las que se puede ligar un Jefe de Área.
@@ -2305,6 +2303,12 @@ def requester_from_notes(notes):
     return nombre or None
 
 
+def admite_ancho(categoria):
+    """Telas y Aluminio-Metal son las únicas categorías que manejan ancho."""
+    nombre = (categoria or '').lower()
+    return any(palabra in nombre for palabra in ('tela', 'fabric', 'aluminio', 'metal'))
+
+
 def area_scope():
     """Área que acota lo que ve el usuario actual, o None si ve todo.
 
@@ -2326,22 +2330,13 @@ def role_required(*roles):
         @wraps(f)
         def wrapper(*a, **kw):
             if not current_user.is_authenticated or current_user.role not in roles:
-                flash('Permisos insuficientes')
-                return redirect(url_for('dashboard'))
+                return sin_permiso('Permisos insuficientes')
             return f(*a, **kw)
         return wrapper
     return deco
 
-def permission_required(perm):
-    def deco(f):
-        @wraps(f)
-        def wrapper(*a, **kw):
-            if not current_user.is_authenticated or not has_perm(current_user, perm):
-                flash('Permisos insuficientes')
-                return redirect(url_for('dashboard'))
-            return f(*a, **kw)
-        return wrapper
-    return deco
+
+permission_required = requiere
 
 
 def seed_verification_codes_fixed():
@@ -2349,12 +2344,7 @@ def seed_verification_codes_fixed():
     Inserta códigos de verificación fijos y permanentes
     que nunca se marcan como usados.
     """
-    codes = [
-        ("REQ-AB12CD", "requisitador"),
-        ("ALM-34EF56", "almacenista"),
-        ("ADM-7890AA", "admin"),
-        ("JEF-5678BB", "jefe_area")
-    ]
+    codes = list(VALID_CODES.items())
 
     for code, role in codes:
         existing = db.session.execute(
@@ -2382,15 +2372,45 @@ def money_if_allowed(value):
 
 @app.context_processor
 def inject_permissions():
-    return dict(has_perm=lambda p: has_perm(current_user, p))
+    return dict(has_perm=lambda p: has_perm(current_user, p), ROLE_LABELS=ROLE_LABELS, estatico=estatico)
+
+
+def estatico(archivo):
+    """URL de un archivo propio con su fecha, para que tras un cambio el navegador no use el viejo."""
+    try:
+        version = int(os.path.getmtime(os.path.join(app.static_folder, archivo)))
+    except OSError:
+        version = 0
+    return url_for('static', filename=archivo, v=version)
+
+
+@app.context_processor
+def inject_menu():
+    """Contadores del menú y de la campana. Si algo falla, la página se pinta sin ellos."""
+    if not current_user.is_authenticated or request.path.startswith('/api/'):
+        return {}
+    contadores = {}
+    try:
+        from adquisiciones import auditoria
+        contadores['avisos'] = notificaciones.sin_leer(current_user)
+        if has_perm(current_user, 'purchase_requests_view'):
+            contadores['solicitudes'] = solicitudes.abiertas()
+        if has_perm(current_user, 'orders_manage'):
+            contadores['ordenes'] = ordenes.pendientes()
+        if has_perm(current_user, 'receipts_audit'):
+            contadores['auditoria'] = auditoria.por_auditar()
+    except Exception as e:
+        db.session.rollback()
+        app.logger.warning(f'No se pudieron calcular los contadores del menú: {e}')
+    return {'menu': contadores}
 
 
 @app.route('/api/sync/materials', methods=['POST'])
 @login_required
 def api_sync_materials():
     """API para sincronizar materiales desde la base remota"""
-    if current_user.role != 'admin':
-        return jsonify({'success': False, 'message': 'Permisos insuficientes'})
+    if not has_perm(current_user, 'warehouse_admin'):
+        return jsonify({'success': False, 'message': 'Permisos insuficientes'}), 403
 
     result = sync_materials_from_remote()
 
@@ -2410,8 +2430,8 @@ def api_sync_materials():
 @login_required
 def api_sync_minmax():
     """API para sincronizar valores min/max desde registro_materiales"""
-    if current_user.role != 'admin':
-        return jsonify({'success': False, 'message': 'Permisos insuficientes'})
+    if not has_perm(current_user, 'warehouse_admin'):
+        return jsonify({'success': False, 'message': 'Permisos insuficientes'}), 403
 
     result = sync_minmax_from_remote()
 
@@ -2432,8 +2452,8 @@ def api_sync_minmax():
 @login_required
 def api_write_to_remote():
     """API para escribir valores min/max locales a la BD remota"""
-    if current_user.role != 'admin':
-        return jsonify({'success': False, 'message': 'Permisos insuficientes'})
+    if not has_perm(current_user, 'warehouse_admin'):
+        return jsonify({'success': False, 'message': 'Permisos insuficientes'}), 403
 
     result = write_minmax_to_remote()
 
@@ -2454,8 +2474,8 @@ def api_write_to_remote():
 @login_required
 def api_full_sync():
     """API para forzar sincronización bidireccional completa"""
-    if current_user.role != 'admin':
-        return jsonify({'success': False, 'message': 'Permisos insuficientes'})
+    if not has_perm(current_user, 'warehouse_admin'):
+        return jsonify({'success': False, 'message': 'Permisos insuficientes'}), 403
 
     results = {}
 
@@ -2485,8 +2505,8 @@ def api_full_sync():
 @login_required
 def api_sync_stocks():
     """API para sincronizar stocks a BD remota"""
-    if current_user.role != 'admin':
-        return jsonify({'success': False, 'message': 'Permisos insuficientes'})
+    if not has_perm(current_user, 'warehouse_admin'):
+        return jsonify({'success': False, 'message': 'Permisos insuficientes'}), 403
 
     result = write_stocks_to_remote()
 
@@ -2521,8 +2541,8 @@ def get_remote_units():
 @login_required
 def api_sync_categories():
     """Sincronizar categorías desde BD remota a tabla local"""
-    if current_user.role != 'admin':
-        return jsonify({'success': False, 'message': 'Permisos insuficientes'})
+    if not has_perm(current_user, 'warehouse_admin'):
+        return jsonify({'success': False, 'message': 'Permisos insuficientes'}), 403
 
     try:
         # Obtener categorías de BD remota
@@ -2579,8 +2599,8 @@ def api_sync_categories():
 @login_required
 def api_sync_units():
     """Sincronizar unidades desde BD remota a tabla local"""
-    if current_user.role != 'admin':
-        return jsonify({'success': False, 'message': 'Permisos insuficientes'})
+    if not has_perm(current_user, 'warehouse_admin'):
+        return jsonify({'success': False, 'message': 'Permisos insuficientes'}), 403
 
     try:
         # Obtener unidades de BD remota
@@ -2777,7 +2797,7 @@ def dashboard():
 
     try:
         # Requisitadores: solo ven alertas dirigidas a ellos (estado de sus propias requisiciones)
-        if current_user.role == 'requisitador':
+        if current_user.role in ROLES_REQUISITADOR:
             system_alerts_query = SystemAlert.query.filter(
                 SystemAlert.target_user_id == current_user.id
             ).order_by(SystemAlert.created_at.desc())
@@ -2796,7 +2816,7 @@ def dashboard():
     except Exception:
         # Si la tabla no existe, crearla y reintentar
         db.create_all()
-        if current_user.role == 'requisitador':
+        if current_user.role in ROLES_REQUISITADOR:
             system_alerts_query = SystemAlert.query.filter(
                 SystemAlert.target_user_id == current_user.id
             ).order_by(SystemAlert.created_at.desc())
@@ -2813,7 +2833,7 @@ def dashboard():
         )
 
     # Personalizar KPIs según rol
-    if current_user.role == 'requisitador':
+    if current_user.role in ROLES_REQUISITADOR:
         # KPIs propios del usuario
         req_pendientes = Request.query.filter_by(user_id=current_user.id, status='pendiente').count()
         req_completadas = Request.query.filter_by(user_id=current_user.id, status='completada').count()
@@ -2872,7 +2892,8 @@ def login():
         # Si el modal trae un rol y no coincide, lo dejamos entrar igual pero avisamos.
         if selected_role and selected_role != (user.role or '').lower():
             flash(
-                f'Ingresaste como {user.role}. (El perfil elegido en la tarjeta era "{selected_role}")',
+                f'Ingresaste como {user.role_label}. (El perfil elegido en la tarjeta era '
+                f'"{ROLE_LABELS.get(selected_role, selected_role)}")',
                 'info'
             )
 
@@ -2891,6 +2912,7 @@ def logout():
 
 @app.route('/materials')
 @login_required
+@permission_required('view_inventory')
 def materials():
     """Vista de materiales con filtros mejorados"""
     page = request.args.get('page', 1, type=int)
@@ -2970,14 +2992,14 @@ def materials():
                          reutilizables_filter=reutilizables_filter,
                          reciclados_filter=reciclados_filter,
                          error_stock_filter=error_stock_filter,
+                         valores=(costeo.valor_inventario([m.id for m in materials_paginated.items])
+                                  if has_perm(current_user, 'view_costs') else {}),
                          consumibles_count=consumibles_count)
 
 @app.route('/materials/add', methods=['GET', 'POST'])
 @login_required
+@permission_required('manage_materials')
 def add_material():
-    if current_user.role == 'requisitador':
-        flash('No tienes permisos para agregar materiales.', 'danger')
-        return redirect(url_for('materials'))
 
     if request.method == 'POST':
         # Auto-generate material code
@@ -3051,7 +3073,8 @@ def add_material():
             unit_cost=float(request.form.get('unit_cost', 0) or 0),
             # Opciones de tela (is_fabric_roll se determina por la categoría)
             is_fabric_roll=is_fabric,
-            fabric_width=float(request.form.get('fabric_width', 0) or 0) if request.form.get('fabric_width') else None,
+            fabric_width=(float(request.form['fabric_width'])
+                          if request.form.get('fabric_width') and admite_ancho(category_name) else None),
             # Opciones de reciclaje: un material puede ser reciclable y reutilizable a la vez
             can_recycle=bool(request.form.get('can_recycle')),
             can_reuse=bool(request.form.get('can_reuse')),
@@ -3065,6 +3088,14 @@ def add_material():
         db.session.flush()  # Obtener el ID asignado por la BD sin hacer commit todavía
         # El código es exactamente igual al ID del material (requerimiento del sistema)
         material.code = str(material.id)
+        if material.current_stock > 0:
+            # La existencia inicial también es una entrada: así tiene capa de costo.
+            db.session.add(StockMovement(
+                material_id=material.id, movement_type='entrada', quantity=material.current_stock,
+                unit_cost=material.unit_cost, reference_type='stock_inicial', user_id=current_user.id,
+                personal=current_user.username, fecha=now_mx().date(), hora=now_mx().time(),
+                notes='Existencia inicial al dar de alta el material'))
+            material.last_movement = now_mx()
         db.session.commit()
         flash(f'Material "{material.name}" agregado exitosamente con código {material.code}')
         return redirect(url_for('materials'))
@@ -3118,9 +3149,8 @@ def requests():
     unique_clients = [c[0] for c in clients]
 
     # Aplicar filtros de permisos
-    # Admin, requisitadores y almacenistas ven todas las requisiciones
-    # Usuario regular solo ve las suyas
-    if current_user.role not in ('admin', 'requisitador', 'almacenista'):
+    # Quien puede listar requisiciones las ve todas; los demás, solo las suyas
+    if not has_perm(current_user, 'list_requisitions'):
         query = query.filter_by(user_id=current_user.id)
 
 
@@ -3301,7 +3331,7 @@ def _enrich_report_materials(project, materials):
 def project_report(project_id):
     project = Project.query.get_or_404(project_id)
     try:
-        report = read_project_report(db.engine, project.fp_code)
+        report = read_project_report(db.engine, project.fp_code, sin_candados=sin_candados())
         # El Jefe de Área solo ve los materiales de su área.
         area = area_scope()
         if area:
@@ -3594,6 +3624,7 @@ def get_project_details(fp_code):
         return jsonify({"success": False, "error": str(e)}), 500
 @app.route('/requests/new', methods=['GET', 'POST'])
 @login_required
+@permission_required('create_requisition')
 def new_request():
     """Ruta para crear nueva requisición - VERSIÓN CORREGIDA"""
     if request.method == 'POST':
@@ -3906,6 +3937,7 @@ def new_request():
             # === AUDIT LOG: CREATE ===
             log_change('request', new_req.id, 'CREATE',
                        notes=f'Nueva requisición {req_number} — FP: {fp_code}')
+            db.session.commit()
 
             # ===== 10. RESPUESTA =====
             return jsonify({
@@ -4022,8 +4054,7 @@ def get_request_details(request_id):
     try:
         req = Request.query.get_or_404(request_id)
 
-        # Verificar permisos: admin, lider, almacenista, requisitador o el propio creador
-        if not (current_user.role in ['admin', 'almacenista', 'requisitador'] or
+        if not (has_perm(current_user, 'list_requisitions') or
                 current_user.is_leader or
                 req.user_id == current_user.id):
             return jsonify({'success': False, 'message': 'Sin permisos para ver esta requisición'})
@@ -4257,11 +4288,11 @@ def print_request(request_id):
     req = Request.query.get_or_404(request_id)
     
     # Verificar permisos (lectura)
-    if not (current_user.role in ['admin', 'requisitador'] or
+    if not (has_perm(current_user, 'list_requisitions') or
             current_user.is_leader or
             req.user_id == current_user.id):
         flash('No tiene permisos para ver esta requisición.', 'danger')
-        return redirect(url_for('home'))
+        return redirect(url_for('requests'))
 
     return render_template('print_request.html', request=req, now=now_mx())
 
@@ -4353,7 +4384,7 @@ def export_project_report(fp_code):
         ws_materials = wb.create_sheet("Materiales Consolidado")
 
         # Misma fuente que el resumen en pantalla (salidas reales por área).
-        report = read_project_report(db.engine, project.fp_code)
+        report = read_project_report(db.engine, project.fp_code, sin_candados=sin_candados())
         mat_headers = ["Área", "Material", "Categoría", "Unidad", "Total Solicitado",
                        "Total Entregado", "Pendiente"]
         for col, header in enumerate(mat_headers, 1):
@@ -4506,6 +4537,12 @@ def request_cancellation(request_id):
             target_user_id=None,
             request_id=req.id
         )
+        notificaciones.avisar(
+            User.query.filter(User.role.in_(STAFF_ROLES)).all(), 'cancelacion_solicitada',
+            f'Piden cancelar RQ{req.request_number}',
+            f'{current_user.username} solicita cancelar RQ{req.request_number} (FP {fp_code}).',
+            url=f'/requests/{req.id}/edit', severidad='warning',
+            contexto=('request_cancellation', req.id), accion='cancelacion_requisicion')
         db.session.commit()
         return jsonify({'success': True, 'message': 'Solicitud de cancelación enviada a almacén'})
     except Exception as e:
@@ -4580,12 +4617,11 @@ def update_request_dates(request_id):
             val = data['assembly_end_date']
             req.assembly_end_date = datetime.strptime(val, '%Y-%m-%d').date() if val else None
 
-        # Las compras pendientes de esta requisición heredan la nueva fecha límite,
-        # salvo que compras ya les haya puesto una propia.
+        # Las solicitudes de compra de esta requisición heredan la nueva fecha
+        # límite, salvo que ya tengan una propia o estén en una orden.
         if req.acquisition_deadline != anterior_adq:
             for compra in PurchaseRequest.query.filter_by(request_id=req.id).all():
-                if not compra.is_closed and (compra.deadline is None or compra.deadline == anterior_adq):
-                    compra.deadline = req.acquisition_deadline
+                solicitudes.mover_fecha(compra, anterior_adq, req.acquisition_deadline, current_user)
 
         db.session.commit()
         return jsonify({'success': True, 'message': 'Fechas actualizadas correctamente'})
@@ -4632,8 +4668,6 @@ def request_is_freely_editable(req):
     """¿Sigue abierta la ventana de edición libre?"""
     return request_edit_seconds_left(req) > 0
 
-
-STAFF_ROLES = ('admin', 'almacenista')
 
 # Acciones posibles sobre una requisición; request_permissions dice cuáles aplican.
 REQUEST_ACTIONS = (
@@ -4723,6 +4757,12 @@ def request_permissions(req, user):
 def deny_unless(req, *acciones):
     """None si current_user puede hacer alguna de `acciones` en `req`; si no, la
     respuesta JSON 403 lista para devolver."""
+    motivo = deny_reason(req, *acciones)
+    return motivo and (jsonify({'success': False, 'message': motivo}), 403)
+
+
+def deny_reason(req, *acciones):
+    """Por qué current_user no puede hacer ninguna de `acciones`; None si sí puede."""
     perms = request_permissions(req, current_user)
     if any(perms.get(a) for a in acciones):
         return None
@@ -4734,7 +4774,7 @@ def deny_unless(req, *acciones):
                   'notas, reducir cantidades, solicitar la cancelación o autorizar cambios sugeridos por almacén.')
     else:
         motivo = PERMISSION_DENIED_MESSAGES.get(acciones[0], 'No tienes permiso para esta acción.')
-    return jsonify({'success': False, 'message': motivo}), 403
+    return motivo
 
 
 def item_lock_reason(item):
@@ -4755,6 +4795,7 @@ def retire_pending_change_requests(item, nota, excepto_id=None):
         cambio.status = 'rechazado'
         cambio.resolved_at = now_mx()
         cambio.response_notes = nota
+        notificaciones.cerrar_contexto('item_change_request', cambio.id, 'atendida')
 
 
 def apply_item_swap(item, material, quantity=None, user=None, excepto_cambio_id=None):
@@ -4762,12 +4803,17 @@ def apply_item_swap(item, material, quantity=None, user=None, excepto_cambio_id=
 
     El análisis contra stock deja de aplicar: el renglón regresa a 'pendiente'
     con quantity_supplied en 0 (si estaba abastecido o pendiente de compra) y se
-    borran las compras que se hubieran solicitado para él. Devuelve un resumen
-    para la bitácora y los mensajes.
+    cancelan las compras que se hubieran solicitado para él. Si alguna ya está en
+    una orden de compra viva, el intercambio se rechaza. Devuelve un resumen para
+    la bitácora y los mensajes.
     """
     anterior = item.material.name if item.material else (item.new_material_name or 'material')
     estado_anterior = item.item_status
     surtido_anterior = item.quantity_supplied or 0
+
+    compra = solicitudes.solicitud_viva(item)
+    canceladas = [compra.request_number] if compra else []
+    solicitudes.sincronizar_con_partida(item, 0, usuario=user or current_user, motivo='Cambio de material')
 
     item.material_id = material.id
     item.is_new_material = False
@@ -4778,12 +4824,6 @@ def apply_item_swap(item, material, quantity=None, user=None, excepto_cambio_id=
     if quantity and quantity > 0:
         item.quantity_requested = quantity
 
-    compras = PurchaseRequest.query.filter_by(request_item_id=item.id).all()
-    compras_borradas = [{'folio': c.request_number, 'cantidad': c.quantity,
-                         'estado': c.status_ref.name if c.status_ref else c.status} for c in compras]
-    for compra in compras:
-        db.session.delete(compra)
-    item.quantity_to_purchase = 0
     item.quantity_supplied = 0
     item.item_status = 'pendiente'
 
@@ -4793,12 +4833,12 @@ def apply_item_swap(item, material, quantity=None, user=None, excepto_cambio_id=
     return {
         'anterior': anterior, 'nuevo': material.name,
         'estado_anterior': estado_anterior, 'surtido_anterior': surtido_anterior,
-        'compras_borradas': compras_borradas,
+        'compras_canceladas': canceladas,
     }
 
 
 def log_item_swap(item, resumen, origen):
-    """Bitácora de un intercambio, incluidas las compras borradas."""
+    """Bitácora de un intercambio. La cancelación de su compra se anota aparte."""
     req_num = item.request.request_number if item.request else ''
     cambios = {'material': (resumen['anterior'], resumen['nuevo'])}
     if resumen['estado_anterior'] != 'pendiente':
@@ -4806,10 +4846,6 @@ def log_item_swap(item, resumen, origen):
     if resumen['surtido_anterior']:
         cambios['quantity_supplied'] = (resumen['surtido_anterior'], 0)
     log_change('request_item', item.id, 'UPDATE', cambios, notes=f'RQ{req_num}: {origen}')
-    for compra in resumen['compras_borradas']:
-        log_change('purchase_request', item.id, 'DELETE', {},
-                   notes=(f"RQ{req_num}: compra {compra['folio']} ({compra['cantidad']:g}, {compra['estado']}) "
-                          f"borrada por intercambio de {resumen['anterior']} a {resumen['nuevo']}"))
 
 
 def cancel_requisition(req, user, motivo):
@@ -4820,6 +4856,8 @@ def cancel_requisition(req, user, motivo):
         if item.item_status not in ('abastecido', 'entregado'):
             item.item_status = 'cancelado'
             retire_pending_change_requests(item, 'Sin efecto: la requisición se canceló.')
+    solicitudes.soltar_requisicion(req, user)
+    notificaciones.cerrar_contexto('request_cancellation', req.id, 'aceptada')
     log_change('request', req.id, 'UPDATE', {'status': ('activa', 'cancelada')},
                notes=f'RQ{req.request_number}: {motivo}')
 
@@ -4845,7 +4883,7 @@ def fp_exit_limit(fp_code, material):
     if not fp_code or not material:
         return None
     try:
-        indices, _ = read_fp_availability(db.engine, fp_code)
+        indices, _ = read_fp_availability(db.engine, fp_code, sin_candados=sin_candados())
     except Exception:
         app.logger.exception('No se pudo leer el tope de salida de %s con sp_resumen_fp', fp_code)
         return None
@@ -4860,80 +4898,9 @@ def fp_exit_limit(fp_code, material):
     return 0.0
 
 
-# ===== COMPRAS =====
-
-def default_purchase_status():
-    """Estado inicial del catálogo para una compra nueva."""
-    return (PurchaseStatus.query.filter_by(is_active=True)
-            .order_by(PurchaseStatus.sort_order.asc(), PurchaseStatus.id.asc()).first())
-
-
-def next_purchase_number():
-    """Folio de compra consecutivo por día: CMP-AAMMDD-NNNN."""
-    prefijo = f"CMP-{now_mx().strftime('%y%m%d')}-"
-    ultimo = (PurchaseRequest.query
-              .filter(PurchaseRequest.request_number.like(f'{prefijo}%'))
-              .order_by(PurchaseRequest.request_number.desc()).first())
-    consecutivo = 1
-    if ultimo:
-        try:
-            consecutivo = int(ultimo.request_number.rsplit('-', 1)[1]) + 1
-        except (ValueError, IndexError):
-            consecutivo = PurchaseRequest.query.count() + 1
-    return f"{prefijo}{consecutivo:04d}"
-
-
-def sync_item_purchase(item, quantity, deadline=None, user=None):
-    """Crea, actualiza o borra la compra pendiente de un renglón de requisición.
-
-    Sustituye a escribir request_item.quantity_to_purchase: la cantidad a comprar
-    vive en purchase_request, con su fecha límite y su estado.
-    Devuelve la PurchaseRequest resultante, o None si no hay nada que comprar.
-    """
-    quantity = round(float(quantity or 0), 4)
-    compra = PurchaseRequest.query.filter_by(request_item_id=item.id).first()
-
-    # sp_resumen_fp sigue leyendo request_item.quantity_to_purchase, así que la
-    # columna se conserva como espejo de lo que falta por comprar. La fuente de
-    # verdad es purchase_request; esto solo evita que el procedimiento quede
-    # con datos viejos.
-    item.quantity_to_purchase = quantity
-
-    if quantity <= 0:
-        # Ya no hay nada que comprar: solo se descarta si compras no la movió.
-        if compra and not compra.is_closed:
-            db.session.delete(compra)
-        return None
-
-    if compra:
-        compra.quantity = quantity
-        if deadline is not None:
-            compra.deadline = deadline
-        return compra
-
-    estado = default_purchase_status()
-    compra = PurchaseRequest(
-        request_number=next_purchase_number(),
-        material_id=item.material_id,
-        quantity=quantity,
-        requested_by=(user.id if user else item.request.user_id),
-        status='pendiente',
-        status_id=estado.id if estado else None,
-        request_id=item.request_id,
-        request_item_id=item.id,
-        deadline=deadline if deadline is not None else item.request.acquisition_deadline,
-        notes=f'Generada por análisis vs stock de RQ{item.request.request_number}',
-    )
-    db.session.add(compra)
-    return compra
-
-
 def item_pending_purchase(item):
-    """Cuánto falta por comprar de un renglón, según purchase_request."""
-    return round(sum(
-        (c.quantity or 0) for c in PurchaseRequest.query.filter_by(request_item_id=item.id).all()
-        if not c.is_closed
-    ), 4)
+    """Cuánto falta por comprar o recibir de un renglón, según sus solicitudes."""
+    return solicitudes.por_recibir(item)
 
 
 def recalculate_request_status(req):
@@ -5049,7 +5016,7 @@ def api_update_item_quantity(id):
             surtido = min(surtido, new_qty)
             item.quantity_supplied = surtido
             falta = max(0, new_qty - surtido)
-            sync_item_purchase(item, falta, user=current_user)
+            solicitudes.sincronizar_con_partida(item, falta, usuario=current_user)
             if falta <= 0:
                 item.item_status = 'abastecido'
         elif item.item_status == 'abastecido':
@@ -5059,7 +5026,7 @@ def api_update_item_quantity(id):
                 # Hace falta más de lo que ya se abasteció: almacén vuelve a analizarlo.
                 item.quantity_supplied = 0
                 item.item_status = 'pendiente'
-                sync_item_purchase(item, 0, user=current_user)
+                solicitudes.sincronizar_con_partida(item, 0, usuario=current_user)
         recalculate_request_status(req)
 
         log_change('request_item', item.id, 'UPDATE', {
@@ -5099,7 +5066,7 @@ def api_update_item_material(id):
     resumen = apply_item_swap(item, material, request.form.get('quantity', type=float), user=current_user)
     log_item_swap(item, resumen, 'material intercambiado directamente')
     db.session.commit()
-    extra = ' Se borró la compra solicitada.' if resumen['compras_borradas'] else ''
+    extra = f" Se canceló {resumen['compras_canceladas'][0]}." if resumen['compras_canceladas'] else ''
     return jsonify({'success': True, 'message': f'Material cambiado a {material.name}.{extra}'})
 
 
@@ -5154,7 +5121,17 @@ def api_delete_request_item(id):
                                                      'Si ya no aplica, cancela la requisición completa.'}), 400
 
     nombre = item.material.name if item.material else (item.new_material_name or 'material')
-    sync_item_purchase(item, 0, user=current_user)
+    if item.purchases:
+        # Con una compra de por medio no se borra: el renglón queda cancelado para
+        # que la solicitud conserve de dónde salió.
+        solicitudes.sincronizar_con_partida(item, 0, usuario=current_user, motivo='Ya no se requiere')
+        retire_pending_change_requests(item, 'Sin efecto: el material se quitó de la requisición.')
+        item.item_status, item.quantity_supplied = 'cancelado', 0
+        recalculate_request_status(req)
+        log_change('request_item', item.id, 'UPDATE', {'item_status': ('pendiente_compra', 'cancelado')},
+                   notes=f'RQ{req.request_number}: {nombre} cancelado en edición libre')
+        db.session.commit()
+        return jsonify({'success': True, 'message': f'{nombre} quedó cancelado porque tenía una solicitud de compra'})
     ItemChangeRequest.query.filter_by(request_item_id=item.id).delete()
     db.session.delete(item)
     recalculate_request_status(req)
@@ -5224,7 +5201,11 @@ def api_update_request_core(id):
 @app.route('/api/request-item/<int:id>/analyze-stock', methods=['POST'])
 @login_required
 def api_analyze_item_stock(id):
-    """Analizar item contra stock y definir cantidades"""
+    """Analizar un material contra existencias: qué se abastece y qué se compra.
+
+    También sirve para revertir uno Abastecido a Pendiente de compra, por ejemplo
+    cuando lo apartado se usó en otra producción y hay que reponerlo.
+    """
     try:
         item = RequestItem.query.get_or_404(id)
 
@@ -5232,10 +5213,11 @@ def api_analyze_item_stock(id):
         if denegado:
             return denegado
 
-        if item.item_status != 'pendiente':
-            return jsonify({'success': False, 'message': 'Item ya fue procesado'})
+        revertir = item.item_status == 'abastecido'
+        if item.item_status != 'pendiente' and not revertir:
+            return jsonify({'success': False, 'message': 'Este material ya se analizó'}), 400
 
-        quantity_to_purchase = float(request.form.get('quantity_to_purchase', 0))
+        quantity_to_purchase = round(float(request.form.get('quantity_to_purchase') or 0), 4)
 
         # Validar
         requested = item.quantity_requested
@@ -5245,6 +5227,12 @@ def api_analyze_item_stock(id):
             return jsonify({'success': False, 'message': 'Cantidad a comprar no puede ser negativa'})
         if quantity_to_purchase > requested:
             return jsonify({'success': False, 'message': 'Cantidad a comprar no puede exceder lo solicitado'})
+        if revertir and quantity_to_purchase == 0:
+            return jsonify({'success': False, 'message': 'Para revertirlo indica cuánto hay que comprar'}), 400
+        entregado = item.quantity_delivered or 0
+        if supplied < entregado - 0.0001:
+            return jsonify({'success': False, 'message': f'Ya se entregaron {entregado:g}; lo abastecido no puede '
+                                                         'quedar por debajo de esa cantidad'}), 400
 
         # Fecha límite de entrega del material comprado. Si no la mandan, se
         # hereda la de adquisición de la requisición.
@@ -5260,8 +5248,8 @@ def api_analyze_item_stock(id):
         old_qty_purchase = item_pending_purchase(item)
         old_qty_supplied = item.quantity_supplied
 
-        # La cantidad a comprar ahora vive en purchase_request, no en el renglón.
-        sync_item_purchase(item, quantity_to_purchase, deadline=deadline, user=current_user)
+        # La cantidad a comprar vive en purchase_request, no en el renglón.
+        solicitudes.sincronizar_con_partida(item, quantity_to_purchase, deadline, current_user)
         item.quantity_supplied = supplied
 
         # Determinar estado
@@ -5288,7 +5276,9 @@ def api_analyze_item_stock(id):
             'item_status':         (old_status, item.item_status),
             'cantidad_a_comprar':  (old_qty_purchase, quantity_to_purchase),
             'quantity_supplied':   (old_qty_supplied, item.quantity_supplied),
-        }, notes=f'Análisis VS Stock — RQ{req_num}')
+        }, notes=(f'Abastecido revertido a pendiente de compra — RQ{req_num}' if revertir
+                  else f'Análisis VS Stock — RQ{req_num}')
+                 + (f". Motivo: {request.form['reason'].strip()}" if (request.form.get('reason') or '').strip() else ''))
 
         db.session.commit()
         return jsonify({
@@ -5317,8 +5307,8 @@ def api_cancel_item(id):
         estado_anterior = item.item_status
         item.item_status = 'cancelado'
         item.quantity_supplied = 0
-        # Si se había pedido compra y compras aún no la cierra, ya no hace falta.
-        sync_item_purchase(item, 0, user=current_user)
+        # Si se había pedido compra y sigue abierta, ya no hace falta.
+        solicitudes.sincronizar_con_partida(item, 0, usuario=current_user, motivo='Ya no se requiere')
         retire_pending_change_requests(item, 'Sin efecto: el material se canceló.')
         recalculate_request_status(item.request)
         nombre = item.material.name if item.material else (item.new_material_name or 'material')
@@ -5346,6 +5336,7 @@ def api_mark_item_supplied(id):
             return jsonify({'success': False, 'message': 'Esta acción solo aplica a items pendientes de compra'})
 
         old_status = item.item_status
+        solicitudes.sincronizar_con_partida(item, 0, usuario=current_user)
         item.item_status = 'abastecido'
         item.quantity_supplied = item.quantity_requested
 
@@ -5409,7 +5400,8 @@ def api_partial_supply_item(id):
         item.quantity_supplied = new_supplied
 
         # Lo recibido deja de estar pendiente de comprar.
-        sync_item_purchase(item, max(0, item.quantity_requested - new_supplied), user=current_user)
+        solicitudes.sincronizar_con_partida(item, max(0, item.quantity_requested - new_supplied),
+                                            usuario=current_user)
 
         if new_supplied >= item.quantity_requested - 0.001:
             item.item_status = 'abastecido'
@@ -5469,6 +5461,7 @@ def api_get_item_details(id):
                 'id': item.id,
                 'quantity_requested': item.quantity_requested,
                 'quantity_supplied': item.quantity_supplied or 0,
+                'quantity_delivered': item.quantity_delivered or 0,
                 'quantity_to_purchase': item_pending_purchase(item),
                 'item_status': item.item_status or 'pendiente',
                 'item_notes': item.item_notes or '',
@@ -5495,8 +5488,16 @@ def get_project_info(fp_code):
         })
     return jsonify({'found': False})
 
+def costos_por_metro(materiales):
+    """{material_id: costo promedio por metro} de lo que queda, según sus capas."""
+    existencias = {m.id: m.current_stock or 0 for m in materiales}
+    return {i: valor / existencias[i] for i, valor in costeo.valor_inventario(list(existencias)).items()
+            if existencias.get(i, 0) > 0}
+
+
 @app.route('/fabric-rolls')
 @login_required
+@permission_required('view_inventory')
 def fabric_rolls():
     search = request.args.get('search', '', type=str)
     location_filter = request.args.get('location', '', type=str)
@@ -5524,6 +5525,7 @@ def fabric_rolls():
     # Obtener solo materiales cuya categoría sea 'Telas'
     materials = Material.query.filter(Material.category.ilike('%tela%')).all()
     return render_template('fabric_rolls.html', rolls=rolls, materials=materials,
+                           costos_por_metro=costos_por_metro(materials) if has_perm(current_user, 'view_costs') else {},
                            free_exit_enabled=get_free_exit_enabled(),
                            include_finished=include_finished)
 
@@ -5664,7 +5666,7 @@ def approve_reject_request():
             if not reason:
                 return jsonify({'success': False, 'message': 'El motivo del rechazo es requerido'})
 
-            req.status = 'cancelada'
+            cancel_requisition(req, current_user, f'rechazada. {reason}')
             req.notes = f"{req.notes}\n\nRECHAZADA: {reason}" if req.notes else f"RECHAZADA: {reason}"
 
             message = 'Requisición rechazada'
@@ -5751,7 +5753,7 @@ def audit_log_view():
 @login_required
 def reports():
     # Líderes y almacenistas también pueden ver reportes; solo requisitadores sin is_leader quedan fuera
-    if current_user.role == 'requisitador' and not current_user.is_leader:
+    if current_user.role in ROLES_REQUISITADOR and not current_user.is_leader:
         flash('Sección no disponible para requisitadores.', 'warning')
         return redirect(url_for('dashboard'))
 
@@ -5767,65 +5769,6 @@ def reports():
         (Material.last_movement < six_months_ago) | (Material.last_movement.is_(None))
     ).order_by(Material.last_movement.desc()).all()
     
-    # Pendientes de compra: la fuente de verdad es purchase_request, no el
-    # número suelto que antes vivía en request_item.quantity_to_purchase.
-    estados = (PurchaseStatus.query.filter_by(is_active=True)
-               .order_by(PurchaseStatus.sort_order.asc(), PurchaseStatus.id.asc()).all())
-    # La plantilla los serializa a JSON, así que se mandan como diccionarios.
-    purchase_statuses = [{'id': e.id, 'name': e.name, 'color': e.color,
-                          'is_final': bool(e.is_final)} for e in estados]
-    cerrados = {e.id for e in PurchaseStatus.query.filter_by(is_final=True).all()}
-
-    compras = (PurchaseRequest.query
-               .options(joinedload(PurchaseRequest.material),
-                        joinedload(PurchaseRequest.status_ref),
-                        joinedload(PurchaseRequest.item),
-                        joinedload(PurchaseRequest.request).joinedload(Request.project))
-               .order_by(PurchaseRequest.created_at.asc())
-               .all())
-    # MySQL no soporta NULLS LAST: las compras sin fecha límite se mandan al final
-    # ordenando en Python.
-    compras.sort(key=lambda c: (c.deadline is None, c.deadline or date.max,
-                                c.created_at or datetime.min))
-
-    pending_purchases_data = []
-    for compra in compras:
-        if compra.status_id in cerrados or (compra.status_id is None and compra.is_closed):
-            continue
-        if (compra.quantity or 0) <= 0:
-            continue
-
-        item = compra.item
-        req  = compra.request or (item.request if item else None)
-        proyecto = req.project if req else None
-        material = compra.material
-
-        pending_purchases_data.append({
-            'id': compra.id,
-            'item_id': item.id if item else None,
-            'request_number': req.request_number if req else '',
-            'purchase_number': compra.request_number,
-            'material_id': compra.material_id or 0,
-            'material_code': (material.code if material else
-                              (item.new_material_code if item else '')) or '',
-            'material_name': (material.name if material else
-                              (item.new_material_name if item else '')) or '',
-            'material_unit': (material.unit if material else
-                              (item.new_material_unit if item else '')) or '',
-            'project_name': proyecto.name if proyecto else 'N/A',
-            'project_fp': proyecto.fp_code if proyecto else 'N/A',
-            'client': (proyecto.client if proyecto else None) or 'N/A',
-            'quantity': round(compra.quantity or 0, 2),
-            'acquisition_deadline': (compra.deadline.strftime('%Y-%m-%d') if compra.deadline
-                                     else (req.acquisition_deadline.strftime('%Y-%m-%d')
-                                           if req and req.acquisition_deadline else '9999-12-31')),
-            'created_at': compra.created_at.strftime('%Y-%m-%d') if compra.created_at else '1970-01-01',
-            'status_id': compra.status_id,
-            'status_label': compra.status_label,
-            'status_color': compra.status_color,
-            'supplier': compra.supplier or '',
-        })
-
     # Estadísticas de devoluciones
     returns_stats = db.session.query(
         StockMovement.condition_on_return,
@@ -5838,8 +5781,10 @@ def reports():
                          low_stock=low_stock,
                          no_movement=no_movement,
                          returns_stats=returns_stats,
-                         purchase_statuses=purchase_statuses,
-                         pending_purchases_data=pending_purchases_data)
+                         valores=costeo.valor_inventario() if has_perm(current_user, 'view_costs') else {},
+                         total_materiales=Material.query.filter(Material.is_active.isnot(False)).count(),
+                         movimientos_mes=StockMovement.query.filter(
+                             StockMovement.created_at >= now_mx().replace(day=1, hour=0, minute=0, second=0)).count())
 # ======== API: CAMBIOS A UNA REQUISICIÓN YA CERRADA A EDICIÓN ========
 
 @app.route('/api/request-item/<int:item_id>/change-request', methods=['POST'])
@@ -5896,15 +5841,14 @@ def api_create_item_change_request(item_id):
     else:
         detalle = f'cancelar {actual}'
 
-    create_system_alert(
-        alert_type='cambio_requisicion',
-        message=f'{current_user.username} solicita {detalle} en RQ{req.request_number}. Requiere tu autorización.',
-        severity='warning',
-        target_user_id=req.user_id,
-        request_id=req.id,
-    )
-
     db.session.flush()
+    mensaje = f'{current_user.username} solicita {detalle} en RQ{req.request_number}. Requiere tu autorización.'
+    db.session.add(SystemAlert(alert_type='cambio_requisicion', message=mensaje, severity='warning',
+                               target_user_id=req.user_id, request_id=req.id, created_at=now_mx()))
+    notificaciones.avisar([req.user_id], 'cambio_requisicion', f'Autoriza un cambio en RQ{req.request_number}',
+                          mensaje + (f' Motivo: {cambio.reason}.' if cambio.reason else ''),
+                          url=f'/requests/{req.id}/edit', severidad='warning',
+                          contexto=('item_change_request', cambio.id), accion='cambio_requisicion')
     log_change('item_change_request', cambio.id, 'CREATE', {},
                notes=f'RQ{req.request_number}: sugerencia de {cambio.change_label} — {detalle}')
     db.session.commit()
@@ -5917,23 +5861,36 @@ def api_create_item_change_request(item_id):
 def api_resolve_item_change_request(change_id):
     """El autor de la requisición acepta o rechaza el cambio propuesto."""
     cambio = ItemChangeRequest.query.get_or_404(change_id)
-    req = cambio.request
-
-    # Solo el autor (requisitador) autoriza o rechaza lo que sugiere almacén.
-    denegado = deny_unless(req, 'accept_swap')
-    if denegado:
-        return denegado
-    if cambio.status != 'pendiente':
-        return jsonify({'success': False, 'message': f'Esa solicitud ya fue {cambio.status}'}), 400
-
     decision = (request.form.get('decision') or '').strip()
     if decision not in ('aceptar', 'rechazar'):
         return jsonify({'success': False, 'message': 'Decisión inválida'}), 400
+    mensaje = resolve_item_change(cambio, decision, (request.form.get('notes') or '').strip() or None)
+    notificaciones.cerrar_contexto('item_change_request', cambio.id,
+                                   'aceptada' if decision == 'aceptar' else 'rechazada')
+    db.session.commit()
+    return jsonify({'success': True, 'message': mensaje})
+
+
+def resolve_item_change(cambio, decision, notas=None):
+    """Aplica o rechaza un cambio sugerido por almacén. Devuelve el mensaje; no
+    hace commit. Lanza Rechazo si ya no procede."""
+    req = cambio.request
+
+    # Solo el autor (requisitador) autoriza o rechaza lo que sugiere almacén.
+    motivo = deny_reason(req, 'accept_swap')
+    if motivo:
+        raise Rechazo(motivo, 403)
+    if cambio.status != 'pendiente':
+        raise Rechazo(f'Esa solicitud ya fue {cambio.status}')
 
     item = cambio.item
+    if decision == 'aceptar':
+        bloqueo = item_lock_reason(item)
+        if bloqueo:
+            raise Rechazo(bloqueo)
     cambio.resolved_by = current_user.id
     cambio.resolved_at = now_mx()
-    cambio.response_notes = (request.form.get('notes') or '').strip() or None
+    cambio.response_notes = notas
 
     if decision == 'rechazar':
         cambio.status = 'rechazado'
@@ -5946,33 +5903,28 @@ def api_resolve_item_change_request(change_id):
         )
         log_change('item_change_request', cambio.id, 'UPDATE', {'status': ('pendiente', 'rechazado')},
                    notes=f'RQ{req.request_number}: cambio rechazado')
-        db.session.commit()
-        return jsonify({'success': True, 'message': 'Solicitud rechazada'})
+        return 'Solicitud rechazada'
 
-    # Aceptada: aplicar el cambio
-    bloqueo = item_lock_reason(item)
-    if bloqueo:
-        return jsonify({'success': False, 'message': bloqueo}), 400
     cambio.status = 'aceptado'
     anterior = item.material.name if item.material else (item.new_material_name or 'material')
 
     if cambio.change_type == 'cancelacion':
         # Sugerencias de cancelación creadas antes de las reglas actuales.
+        solicitudes.sincronizar_con_partida(item, 0, usuario=current_user, motivo='Ya no se requiere')
         item.item_status = 'cancelado'
         item.quantity_supplied = 0
-        sync_item_purchase(item, 0, user=current_user)
         retire_pending_change_requests(item, 'Sin efecto: el material se canceló.', excepto_id=cambio.id)
         recalculate_request_status(req)
         detalle = f'{anterior} cancelado'
     else:
         # Mismo intercambio que el directo: conserva el renglón, lo regresa a
-        # pendiente y borra la compra solicitada.
+        # pendiente y cancela la compra solicitada.
         resumen = apply_item_swap(item, cambio.new_material, cambio.new_quantity,
                                   user=current_user, excepto_cambio_id=cambio.id)
         log_item_swap(item, resumen, f'intercambio sugerido por almacén y autorizado por {current_user.username}')
         detalle = f'{anterior} → {cambio.new_material.name}'
-        if resumen['compras_borradas']:
-            detalle += ' (se borró la compra solicitada)'
+        if resumen['compras_canceladas']:
+            detalle += f" (se canceló {resumen['compras_canceladas'][0]})"
 
     create_system_alert(
         alert_type='cambio_requisicion',
@@ -5983,8 +5935,40 @@ def api_resolve_item_change_request(change_id):
     )
     log_change('item_change_request', cambio.id, 'UPDATE', {'status': ('pendiente', 'aceptado')},
                notes=f'RQ{req.request_number}: {cambio.change_label} aplicada — {detalle}')
-    db.session.commit()
-    return jsonify({'success': True, 'message': f'Cambio aplicado: {detalle}'})
+    return f'Cambio aplicado: {detalle}'
+
+
+def _resolver_cambio(cambio_id, decision):
+    cambio = db.session.get(ItemChangeRequest, cambio_id)
+    if not cambio:
+        raise Rechazo('Esa sugerencia ya no existe.', 404)
+    return resolve_item_change(cambio, decision)
+
+
+def _resolver_cancelacion(req_id, decision):
+    """Almacén acepta o rechaza la cancelación que pidió el autor de una requisición."""
+    req = db.session.get(Request, req_id)
+    motivo = deny_reason(req, 'authorize_cancellation') if req else 'La requisición ya no existe.'
+    if motivo:
+        raise Rechazo(motivo, 403)
+    if decision == 'aceptar':
+        cancel_requisition(req, current_user, 'cancelación autorizada por almacén')
+    else:
+        req.cancellation_requested = False
+        log_change('request', req.id, 'UPDATE', {'cancellation_requested': (True, False)},
+                   notes=f'RQ{req.request_number}: cancelación rechazada por almacén')
+    create_system_alert(
+        alert_type='cancelacion_autorizada' if decision == 'aceptar' else 'cancelacion_rechazada',
+        message=(f'{current_user.username} autorizó la cancelación de tu RQ{req.request_number}'
+                 if decision == 'aceptar' else
+                 f'{current_user.username} no autorizó cancelar tu RQ{req.request_number}: sigue activa'),
+        severity='info' if decision == 'aceptar' else 'warning',
+        target_user_id=req.user_id, request_id=req.id)
+    return 'Requisición cancelada' if decision == 'aceptar' else 'La requisición sigue activa'
+
+
+notificaciones.registrar_accion('cambio_requisicion', _resolver_cambio)
+notificaciones.registrar_accion('cancelacion_requisicion', _resolver_cancelacion)
 
 
 @app.route('/api/change-requests/pending')
@@ -6022,138 +6006,6 @@ def api_pending_change_requests():
         'requested_at': c.requested_at.strftime('%d/%m/%Y %H:%M') if c.requested_at else '',
         'is_mine': c.request.user_id == current_user.id if c.request else False,
     } for c in cambios]})
-
-
-# ======== API: CATÁLOGO DE ESTADOS DE COMPRA ========
-
-@app.route('/api/purchase-statuses', methods=['GET'])
-@login_required
-def api_purchase_statuses():
-    """Estados disponibles para el seguimiento de una compra."""
-    estados = (PurchaseStatus.query.filter_by(is_active=True)
-               .order_by(PurchaseStatus.sort_order.asc(), PurchaseStatus.id.asc()).all())
-    return jsonify({'success': True, 'statuses': [{
-        'id': e.id, 'name': e.name, 'color': e.color,
-        'sort_order': e.sort_order, 'is_final': bool(e.is_final),
-    } for e in estados]})
-
-
-@app.route('/api/purchase-statuses', methods=['POST'])
-@login_required
-def api_create_purchase_status():
-    """Alta de un estado del catálogo. Lo define el encargado de compras."""
-    if current_user.role not in ('admin', 'almacenista'):
-        return jsonify({'success': False, 'message': 'Sin permisos para editar el catálogo de estados'}), 403
-
-    nombre = (request.form.get('name') or '').strip()
-    if not nombre:
-        return jsonify({'success': False, 'message': 'El nombre del estado es obligatorio'}), 400
-    if PurchaseStatus.query.filter(func.lower(PurchaseStatus.name) == nombre.lower()).first():
-        return jsonify({'success': False, 'message': f'Ya existe un estado llamado "{nombre}"'}), 400
-
-    ultimo = PurchaseStatus.query.order_by(PurchaseStatus.sort_order.desc()).first()
-    estado = PurchaseStatus(
-        name=nombre,
-        color=(request.form.get('color') or 'secondary').strip(),
-        sort_order=(ultimo.sort_order + 10) if ultimo else 10,
-        is_final=request.form.get('is_final') in ('1', 'true', 'on'),
-    )
-    db.session.add(estado)
-    db.session.commit()
-    log_change('purchase_status', estado.id, 'CREATE', {}, notes=f'Estado de compra "{nombre}" creado')
-    return jsonify({'success': True, 'message': f'Estado "{nombre}" creado',
-                    'status': {'id': estado.id, 'name': estado.name, 'color': estado.color,
-                               'is_final': bool(estado.is_final)}})
-
-
-@app.route('/api/purchase-statuses/<int:status_id>', methods=['PUT', 'DELETE'])
-@login_required
-def api_update_purchase_status(status_id):
-    if current_user.role not in ('admin', 'almacenista'):
-        return jsonify({'success': False, 'message': 'Sin permisos para editar el catálogo de estados'}), 403
-
-    estado = PurchaseStatus.query.get_or_404(status_id)
-
-    if request.method == 'DELETE':
-        # Baja lógica: las compras que ya lo usan conservan su historial.
-        estado.is_active = False
-        db.session.commit()
-        log_change('purchase_status', estado.id, 'UPDATE', {'is_active': (True, False)},
-                   notes=f'Estado de compra "{estado.name}" desactivado')
-        return jsonify({'success': True, 'message': f'Estado "{estado.name}" desactivado'})
-
-    anterior = (estado.name, estado.color, estado.is_final)
-    if request.form.get('name'):
-        estado.name = request.form['name'].strip()
-    if request.form.get('color'):
-        estado.color = request.form['color'].strip()
-    if request.form.get('sort_order'):
-        estado.sort_order = int(request.form['sort_order'])
-    if 'is_final' in request.form:
-        estado.is_final = request.form.get('is_final') in ('1', 'true', 'on')
-    db.session.commit()
-    log_change('purchase_status', estado.id, 'UPDATE', {
-        'name':     (anterior[0], estado.name),
-        'color':    (anterior[1], estado.color),
-        'is_final': (anterior[2], estado.is_final),
-    }, notes='Estado de compra actualizado')
-    return jsonify({'success': True, 'message': 'Estado actualizado'})
-
-
-@app.route('/api/purchases/<int:purchase_id>/status', methods=['POST'])
-@login_required
-def api_set_purchase_status(purchase_id):
-    """Cambia el estado de una compra desde el reporte de compras pendientes."""
-    if current_user.role not in ('admin', 'almacenista'):
-        return jsonify({'success': False, 'message': 'Sin permisos para mover compras'}), 403
-
-    compra = PurchaseRequest.query.get_or_404(purchase_id)
-    status_id = request.form.get('status_id', type=int)
-    estado = PurchaseStatus.query.get(status_id) if status_id else None
-    if not estado:
-        return jsonify({'success': False, 'message': 'Estado no encontrado'}), 400
-
-    anterior = compra.status_label
-    compra.status_id = estado.id
-    compra.status = estado.name.lower().replace(' ', '_')
-    if request.form.get('supplier') is not None:
-        compra.supplier = (request.form.get('supplier') or '').strip() or None
-    if request.form.get('deadline'):
-        try:
-            compra.deadline = datetime.strptime(request.form['deadline'], '%Y-%m-%d').date()
-        except ValueError:
-            return jsonify({'success': False, 'message': 'Fecha límite inválida'}), 400
-
-    # Al cerrar la compra, el espejo request_item.quantity_to_purchase deja de
-    # reflejar lo pendiente. Se recalcula para que sp_resumen_fp —que lee esa
-    # columna— no siga reportando una compra que ya se cerró.
-    if estado.is_final and compra.item:
-        db.session.flush()
-        compra.item.quantity_to_purchase = item_pending_purchase(compra.item)
-
-    # Si compras cierra la compra, el renglón deja de estar pendiente de compra.
-    if estado.is_final and compra.item and compra.item.item_status == 'pendiente_compra':
-        item = compra.item
-        if estado.name.lower() != 'cancelada':
-            item.quantity_supplied = item.quantity_requested
-            item.item_status = 'abastecido'
-            create_system_alert(
-                alert_type='material_abastecido',
-                message=f'La compra de {compra.material.name if compra.material else "material"} '
-                        f'de RQ{item.request.request_number} fue marcada como {estado.name}',
-                severity='success',
-                target_user_id=item.request.user_id,
-                request_id=item.request_id,
-            )
-        recalculate_request_status(item.request)
-
-    db.session.commit()
-    log_change('purchase_request', compra.id, 'UPDATE',
-               {'status': (anterior, estado.name)},
-               notes=f'Compra {compra.request_number}: {anterior} → {estado.name}')
-    return jsonify({'success': True, 'message': f'Compra marcada como "{estado.name}"',
-                    'status_label': estado.name, 'status_color': estado.color,
-                    'is_final': bool(estado.is_final)})
 
 
 @app.route('/leader-dashboard')
@@ -6403,6 +6255,7 @@ def get_pending_returns():
 # Ruta para importar movimientos desde Excel
 @app.route('/api/stock/movements/import', methods=['POST'])
 @login_required
+@permission_required('register_movements')
 def import_movements():
     if 'file' not in request.files:
         return jsonify({'success': False, 'message': 'No se seleccionó archivo'})
@@ -6586,12 +6439,12 @@ def download_movements_template():
 @login_required
 def disable_material(material_id):
     """
-    Deshabilita (baja lógica) un material – solo admins.
+    Deshabilita (baja lógica) un material (Administrador y Almacenista Admin).
     Si tiene stock: requiere transfer_to_id para mover el stock al material destino.
     Si stock=0: lo deshabilita directamente.
     """
-    if current_user.role != 'admin':
-        return jsonify({'success': False, 'message': 'Solo los administradores pueden deshabilitar materiales.'}), 403
+    if not has_perm(current_user, 'warehouse_admin'):
+        return jsonify({'success': False, 'message': 'No tienes permiso para deshabilitar materiales.'}), 403
 
     material = Material.query.get_or_404(material_id)
 
@@ -6631,12 +6484,14 @@ def disable_material(material_id):
                 hora=now_mx().time(),
             )
             db.session.add(mov_out)
+            db.session.flush()   # aquí el motor de costos le fija lo que valía
 
-            # Registrar entrada en el material destino
+            # Registrar entrada en el material destino, con ese mismo costo
             mov_in = StockMovement(
                 material_id=dest.id,
                 movement_type='ajuste',
                 quantity=qty_to_transfer,
+                unit_cost=mov_out.unit_cost,
                 notes=f'Transferencia recibida de material deshabilitado: {material.name} ({material.code})',
                 user_id=current_user.id,
                 fecha=now_mx().date(),
@@ -6665,11 +6520,8 @@ def disable_material(material_id):
 
 @app.route('/materials/<int:material_id>/edit', methods=['GET', 'POST'])
 @login_required
+@permission_required('manage_materials')
 def edit_material(material_id):
-    if current_user.role == 'requisitador':
-        flash('No tienes permisos para editar materiales.', 'danger')
-        return redirect(url_for('materials'))
-
     """Editar un material existente"""
     material = Material.query.get_or_404(material_id)
 
@@ -6677,8 +6529,7 @@ def edit_material(material_id):
         try:
             # Verificar si es una acción de eliminación
             if request.form.get('action') == 'delete':
-                # Solo admins pueden eliminar
-                if current_user.role != 'admin':
+                if not has_perm(current_user, 'warehouse_admin'):
                     return jsonify({
                         'success': False,
                         'message': 'Solo los administradores pueden eliminar materiales'
@@ -6698,6 +6549,16 @@ def edit_material(material_id):
                 return jsonify({
                     'success': False,
                     'message': 'El stock máximo debe ser mayor al stock mínimo'
+                })
+
+            # Un costo en cero no borra el anterior: el vigente es el último que se
+            # capturó en Materiales_costos.
+            nuevo_costo = float(request.form.get('unit_cost') or 0)
+            if has_perm(current_user, 'warehouse_admin') and (
+                    nuevo_costo < 0 or (nuevo_costo == 0 and (material.unit_cost or 0) > 0)):
+                return jsonify({
+                    'success': False,
+                    'message': f'Captura un costo mayor a 0. El último registrado es ${material.unit_cost or 0:,.2f}.'
                 })
 
             # === CAPTURAR VALORES ACTUALES ANTES DE SOBRESCRIBIR ===
@@ -6742,17 +6603,16 @@ def edit_material(material_id):
 
             material.unit = unit
 
-            # Ancho de tela
-            if is_fabric and request.form.get('fabric_width'):
+            # Ancho: solo Telas y Aluminio-Metal lo usan (para convertir m ↔ m²)
+            if admite_ancho(category) and request.form.get('fabric_width'):
                 material.fabric_width = float(request.form.get('fabric_width') or 0)
 
             # Actualizar stocks y costos
             material.min_stock = min_stock
             material.max_stock = max_stock
 
-            # Solo admins pueden cambiar costos
-            if current_user.role == 'admin':
-                material.unit_cost = float(request.form.get('unit_cost') or 0)
+            if has_perm(current_user, 'warehouse_admin'):
+                material.unit_cost = nuevo_costo
 
             # Actualizar opciones de reciclaje: puede ser reciclable y reutilizable a la vez
             material.can_recycle = bool(request.form.get('can_recycle'))
@@ -6852,6 +6712,8 @@ def edit_material(material_id):
 
     return render_template('edit_material.html',
                          material=material,
+                         valor_capas=costeo.valor_inventario([material.id]).get(material.id, 0),
+                         costos=historial(material) if has_perm(current_user, 'warehouse_admin') else [],
                          remote_categories=remote_categories,
                          remote_units=remote_units,
                          local_categories=local_categories,
@@ -6859,10 +6721,8 @@ def edit_material(material_id):
 
 @app.route('/material/delete/<int:material_id>', methods=['POST'])
 @login_required
+@permission_required('warehouse_admin')
 def delete_material(material_id):
-    if current_user.role == 'requisitador':
-        return jsonify({'success': False, 'error': 'No tienes permisos para eliminar materiales.'}), 403
-
     """Eliminar un material"""
     try:
         material = Material.query.get_or_404(material_id)
@@ -6923,11 +6783,8 @@ def delete_material(material_id):
 
 @app.route('/materials/<int:material_id>/add-stock')
 @login_required
+@permission_required('register_movements')
 def add_stock_page(material_id):
-    if current_user.role == 'requisitador':
-        flash('No tienes permisos para agregar stock.', 'danger')
-        return redirect(url_for('materials'))
-
     """Página para agregar stock a un material"""
     material = Material.query.get_or_404(material_id)
     return render_template('add_stock.html', material=material)
@@ -6935,16 +6792,16 @@ def add_stock_page(material_id):
 
 @app.route('/materials/<int:material_id>/add-stock', methods=['POST'])
 @login_required
+@permission_required('register_movements')
 def add_stock_api(material_id):
-    if current_user.role == 'requisitador':
-        return jsonify({'success': False, 'message': 'No tienes permisos para agregar stock.'}), 403
-
     """Procesar entrada de stock a un material"""
     try:
         material = Material.query.get_or_404(material_id)
 
         quantity = float(request.form.get('quantity', 0))
         movement_type = request.form.get('movement_type', 'entrada')
+        if movement_type not in ('entrada', 'devolucion', 'ajuste', 'produccion'):
+            movement_type = 'entrada'
         fp_code = request.form.get('fp_code', '').strip()
         notes = request.form.get('notes', '').strip()
         proveedor = request.form.get('proveedor', '').strip()
@@ -6969,6 +6826,7 @@ def add_stock_api(material_id):
             movement_type=movement_type,
             quantity=quantity,
             fp_code=fp_code if fp_code else None,
+            unit_cost=entry_unit_cost(material, request.form.get('unit_cost')),
             user_id=current_user.id,
             notes=' | '.join(full_notes) if full_notes else None,
             created_at=now_mx(),
@@ -6995,15 +6853,15 @@ def add_stock_api(material_id):
 @app.route('/api/materials/<int:material_id>/adjust-stock', methods=['POST'])
 @login_required
 def adjust_material_stock(material_id):
-    """Ajuste manual de inventario - solo admins.
+    """Ajuste manual de inventario (Administrador y Almacenista Admin).
 
     Fija el stock del material en la cantidad contada físicamente y deja
     registro con movement_type='ajuste'. El movimiento guarda la diferencia
     aplicada en 'quantity' y el stock previo en 'previous_stock', de modo que
     el stock resultante siempre se puede reconstruir.
     """
-    if current_user.role != 'admin':
-        return jsonify({'success': False, 'message': 'Solo los administradores pueden ajustar el stock.'}), 403
+    if not has_perm(current_user, 'warehouse_admin'):
+        return jsonify({'success': False, 'message': 'No tienes permiso para ajustar el stock.'}), 403
 
     material = Material.query.get_or_404(material_id)
     data = request.get_json(silent=True) or request.form
@@ -7023,8 +6881,22 @@ def adjust_material_stock(material_id):
     if not reason:
         return jsonify({'success': False, 'message': 'Indique el motivo del ajuste.'}), 400
 
+    # Se toma la fila para que la diferencia se calcule contra la existencia real,
+    # aunque alguien más esté registrando una salida en este momento.
+    material = Material.query.filter_by(id=material_id).with_for_update().populate_existing().one()
     previous_stock = round(material.current_stock or 0, 4)
     difference = round(new_stock - previous_stock, 4)
+    # Lo que sobra entra como una capa nueva con su propio costo; lo que falta sale
+    # de las capas más antiguas, así que ahí el costo no se captura.
+    unit_cost = material.unit_cost
+    costo_capturado = str(data.get('unit_cost') or '').strip()
+    if difference > 0 and costo_capturado:
+        try:
+            unit_cost = round(float(costo_capturado.replace(',', '')), 6)
+        except ValueError:
+            return jsonify({'success': False, 'message': 'El costo unitario debe ser un número válido.'}), 400
+        if not 0 <= unit_cost < 1e9:
+            return jsonify({'success': False, 'message': 'El costo unitario no puede ser negativo.'}), 400
     if difference == 0:
         return jsonify({
             'success': False,
@@ -7041,7 +6913,7 @@ def adjust_material_stock(material_id):
             movement_type='ajuste',
             quantity=difference,             # diferencia aplicada (+/-)
             previous_stock=previous_stock,   # stock antes del ajuste
-            unit_cost=material.unit_cost,
+            unit_cost=unit_cost,
             reference_type='ajuste',
             user_id=current_user.id,
             personal=(current_user.full_name or current_user.username)[:100],
@@ -7105,8 +6977,10 @@ def get_material_details(material_id):
             StockMovement.created_at >= thirty_days_ago
         ).count()
 
-        # Calcular valor total
-        total_value = (material.current_stock * (material.unit_cost or 0))
+        # El valor sale de las capas de costo con existencia, y solo lo ve quien
+        # tiene permiso de ver importes.
+        ve_importes = has_perm(current_user, 'view_costs')
+        total_value = costeo.valor_inventario([material_id]).get(material_id, 0) if ve_importes else None
 
         # Estado del stock - CONSIDERAR MIN/MAX = 0
         if material.min_stock > 0 and material.current_stock <= material.min_stock:
@@ -7127,8 +7001,8 @@ def get_material_details(material_id):
             'current_stock': material.current_stock,
             'min_stock': material.min_stock,
             'max_stock': material.max_stock,
-            'unit_cost': material.unit_cost or 0,
-            'total_value': round(total_value, 2),
+            'unit_cost': (material.unit_cost or 0) if ve_importes else None,
+            'total_value': round(total_value, 2) if ve_importes else None,
             'is_fabric_roll': getattr(material, 'is_fabric_roll', False),
             'can_recycle': getattr(material, 'can_recycle', False),
             'can_reuse': getattr(material, 'can_reuse', False),
@@ -7356,14 +7230,52 @@ def export_movements():
     return send_file(filepath, as_attachment=True, download_name=filename)
 
 
+def tomar_materiales(ids):
+    """{id: material}, bloqueados hasta guardar: así la existencia que se valida es la
+    que se descuenta, aunque dos personas saquen lo mismo a la vez."""
+    ids = {int(i) for i in ids if str(i or '').strip().isdigit()}
+    return {m.id: m for m in Material.query.filter(Material.id.in_(ids)).order_by(Material.id)
+            .with_for_update().populate_existing().all()} if ids else {}
+
+
+def ultima_salida(fp_code, ids):
+    """La salida más reciente de esos materiales para una FP. El tope de sp_resumen_fp se
+    lee antes de bloquear (el procedimiento usa otra conexión y esperaría nuestro propio
+    candado); si esto cambió al bloquear, alguien sacó material mientras tanto."""
+    ids = [int(i) for i in ids if str(i or '').strip().isdigit()]
+    return db.session.query(func.max(StockMovement.id)).filter(
+        StockMovement.fp_code == fp_code, StockMovement.movement_type == 'salida',
+        StockMovement.material_id.in_(ids or [0])).scalar()
+
+
+def error_de_movimiento(e):
+    """Un choque entre dos operaciones simultáneas no es una falla: se repite y ya."""
+    codigo = getattr(getattr(e, 'orig', None), 'args', (None,))[0]
+    if codigo in (1205, 1213):   # espera agotada o interbloqueo
+        return 'Otra persona está moviendo ese material en este momento. No se guardó nada; vuelve a intentarlo.'
+    return f'Error: {e}'
+
+
+OTRA_SALIDA = 'Otra persona acaba de registrar una salida de este material para esta FP. Actualiza y vuelve a intentarlo.'
+
+
+def entry_unit_cost(material, capturado):
+    """Costo de una entrada manual: el capturado, si quien captura ve importes; si no,
+    el que tiene el material en el catálogo."""
+    capturado = str(capturado or '').replace(',', '').strip()
+    if capturado and has_perm(current_user, 'view_costs'):
+        costo = float(capturado)
+        if not 0 <= costo < 1e9:
+            raise ValueError('el costo unitario no es válido')
+        return costo
+    return material.unit_cost
+
+
 # Ruta para registrar entrada rápida
 @app.route('/api/stock/entry', methods=['POST'])
 @login_required
 @permission_required('register_movements')
 def register_entry():
-    if current_user.role == 'requisitador':
-        return jsonify({'success': False, 'message': 'No tienes permisos para registrar entradas.'}), 403
-
     try:
         data = request.form
         material_id = data.get('material_id')
@@ -7384,7 +7296,7 @@ def register_entry():
             quantity=quantity,
             rollos=int(data.get('rollos', 0)),
             area=data.get('location') or data.get('area'),
-            unit_cost=material.unit_cost, # Costo automático del catálogo
+            unit_cost=entry_unit_cost(material, data.get('unit_cost')),
             fecha=now_mx().date(), # Fecha automática
             hora=now_mx().time(), # Hora automática
             personal=current_user.username, # Personal loggeado
@@ -7463,7 +7375,7 @@ def get_requisitioned_materials():
         # Con stock libre o salidas libres el tope del procedimiento no manda: si
         # lo aplicara, los materiales sin saldo abastecido desaparecerían del listado.
         try:
-            disponibilidad, filas_sp = read_fp_availability(db.engine, fp_code)
+            disponibilidad, filas_sp = read_fp_availability(db.engine, fp_code, sin_candados=sin_candados())
         except Exception:
             app.logger.exception('No se pudo leer la disponibilidad de %s con sp_resumen_fp', fp_code)
     usa_sp = bool(disponibilidad['by_id'] or disponibilidad['by_code'] or disponibilidad['by_name'])
@@ -7595,9 +7507,6 @@ def get_recycled_options(material_id):
 @login_required
 @permission_required('register_movements')
 def register_exit():
-    if current_user.role == 'requisitador':
-        return jsonify({'success': False, 'message': 'No tienes permisos para registrar salidas.'}), 403
-
     """
     Registra una salida de material.
     Ahora usa 'department' en lugar de 'area'
@@ -7622,7 +7531,11 @@ def register_exit():
         # Tope autorizado por sp_resumen_fp para este FP y material. En modo
         # Salida Libre no se aplica: ese toggle existe para poder sacar material
         # sin las restricciones de la requisición.
+        previa = ultima_salida(fp_code, [material_id])
         tope = fp_exit_limit(fp_code, material) if fp_exit_limit_enforced() else None
+        tomar_materiales([material_id])
+        if tope is not None and ultima_salida(fp_code, [material_id]) != previa:
+            return jsonify({'success': False, 'message': OTRA_SALIDA}), 409
         if tope is not None and quantity > tope + 0.001:
             return jsonify({
                 'success': False,
@@ -7691,10 +7604,8 @@ def register_exit():
 
     except Exception as e:
         db.session.rollback()
-        print(f"❌ Error en register_exit: {str(e)}")
-        import traceback
-        traceback.print_exc()
-        return jsonify({'success': False, 'message': f'Error: {str(e)}'})
+        app.logger.exception('Error al registrar una salida')
+        return jsonify({'success': False, 'message': error_de_movimiento(e)})
 @app.route('/api/stock/pending-return-by-fp')
 @login_required
 def get_pending_return_by_fp():
@@ -7860,9 +7771,6 @@ def get_current_user_fullname():
 @login_required
 @permission_required('register_movements')
 def register_exit_multiple():
-    if current_user.role == 'requisitador':
-        return jsonify({'success': False, 'message': 'No tienes permisos para registrar salidas.'}), 403
-
     """
     Registra múltiples salidas de material en una sola operación.
     Soporta salidas de consumibles sin requisición (is_consumable_exit=True).
@@ -7915,6 +7823,8 @@ def register_exit_multiple():
 
         movements_created = []
         errors = []
+        ids_salida = [item.get('material_id') for item in materials]
+        previa = ultima_salida(fp_code, ids_salida)
 
         # Tope autorizado por sp_resumen_fp. Solo aplica a una salida contra
         # requisición: los consumibles no pasan por una (van al FP administrativo
@@ -7925,12 +7835,15 @@ def register_exit_multiple():
         topes_fp = {}
         if aplica_tope_fp:
             try:
-                indices_fp, _ = read_fp_availability(db.engine, fp_code)
+                indices_fp, _ = read_fp_availability(db.engine, fp_code, sin_candados=sin_candados())
                 if indices_fp['by_id'] or indices_fp['by_code'] or indices_fp['by_name']:
                     topes_fp = indices_fp
             except Exception:
                 app.logger.exception('No se pudo leer el tope de salida de %s con sp_resumen_fp', fp_code)
         restante_fp = {}
+        tomados = tomar_materiales(ids_salida)
+        if topes_fp and ultima_salida(fp_code, ids_salida) != previa:
+            return jsonify({'success': False, 'message': OTRA_SALIDA}), 409
 
         def tope_autorizado(mat):
             """Tope vivo del material en esta salida, o None si no aplica."""
@@ -7953,7 +7866,7 @@ def register_exit_multiple():
                 material_id = item.get('material_id')
                 quantity = round(float(item.get('quantity')), 2)
 
-                material = Material.query.get(material_id)
+                material = tomados.get(int(material_id))
                 if not material:
                     errors.append(f"Material ID {material_id} no encontrado")
                     continue
@@ -8064,6 +7977,8 @@ def register_exit_multiple():
                     'quantity': quantity
                 })
 
+            except OperationalError:
+                raise   # la base ya deshizo la operación completa: no hay nada que seguir
             except Exception as e:
                 errors.append(f"Error procesando material {item.get('material_id')}: {str(e)}")
                 continue
@@ -8093,13 +8008,8 @@ def register_exit_multiple():
 
     except Exception as e:
         db.session.rollback()
-        app.logger.error(f"Error en register_exit_multiple: {str(e)}")
-        import traceback
-        traceback.print_exc()
-        return jsonify({
-            'success': False,
-            'message': f'Error: {str(e)}'
-        })
+        app.logger.exception('Error al registrar salidas')
+        return jsonify({'success': False, 'message': error_de_movimiento(e)})
 
 
 @app.route('/api/stock/material-pending-quantity')
@@ -8169,6 +8079,7 @@ def get_material_pending_quantity():
 # Ruta para registrar retorno completo
 @app.route('/api/stock/return', methods=['POST'])
 @login_required
+@permission_required('register_movements')
 def register_return():
     """Retorno general de material de un proyecto.
 
@@ -8179,9 +8090,6 @@ def register_return():
       original, que suma al stock del material reciclado (no al original).
     - Desecho     → se registra el retorno pero no regresa nada al inventario.
     """
-    if current_user.role == 'requisitador':
-        return jsonify({'success': False, 'message': 'No tienes permisos para registrar retornos.'}), 403
-
     try:
         fp_code     = (request.form.get('fp_code') or '').strip()
         material_id = request.form.get('material_id', type=int)
@@ -8330,6 +8238,7 @@ def register_return():
 
         log_change('stock_movement', return_movement.id, 'CREATE', {},
                    notes=f'Retorno {condition} de {material.code} — FP {fp_code}')
+        db.session.commit()
         return jsonify({'success': True, 'message': mensaje})
 
     except Exception as e:
@@ -8340,50 +8249,58 @@ def register_return():
 # Ruta para eliminar movimiento
 @app.route('/api/stock/movements/<int:movement_id>', methods=['DELETE'])
 @login_required
+@permission_required('delete_movement')
 def delete_movement(movement_id):
-    if current_user.role != 'admin':
-        return jsonify({'success': False, 'message': 'Permisos insuficientes'})
 
     try:
         movement = StockMovement.query.get(movement_id)
         if not movement:
             return jsonify({'success': False, 'message': 'Movimiento no encontrado'})
 
-        # Revertir cambios en el stock
+        # Qué le hizo este movimiento a la existencia: eso es lo que se revierte.
         material = movement.material
-        if movement.movement_type == 'entrada':
-            material.current_stock -= movement.quantity
-        elif movement.movement_type == 'salida':
-            material.current_stock += movement.quantity
-            # Revertir quantity_delivered en el RequestItem asociado (si es de requisición)
-            if movement.reference_type == 'requisicion' and movement.fp_code:
-                project = Project.query.filter_by(fp_code=movement.fp_code).first()
-                if project:
-                    department = movement.area  # guardado en campo 'area'
-                    req_item = db.session.query(RequestItem)\
-                        .join(Request)\
-                        .filter(
-                            Request.project_id == project.id,
-                            Request.department == department,
-                            RequestItem.material_id == movement.material_id
-                        ).first()
-                    if req_item and req_item.quantity_delivered:
-                        req_item.quantity_delivered = max(0, (req_item.quantity_delivered or 0) - movement.quantity)
-                        # Actualizar status del item si ya no está totalmente entregado
-                        if req_item.item_status == 'entregado' and req_item.quantity_delivered < req_item.quantity_requested:
-                            req_item.item_status = 'abastecido'
-                        recalculate_request_status(req_item.request)
-        elif movement.movement_type == 'retorno':
-            # Solo el retorno reutilizable sumó al stock del material original.
-            # El reciclable entró como material reciclado (movimientos aparte) y
-            # el desecho no tocó el inventario.
-            if (movement.condition_on_return or 'reutilizable') == 'reutilizable':
-                material.current_stock -= movement.quantity
-        elif movement.movement_type == 'ajuste':
-            # En ajustes 'quantity' es la diferencia aplicada: revertirla
-            material.current_stock -= (movement.quantity or 0)
+        cantidad = movement.quantity or 0
+        tipo = movement.movement_type
+        if tipo == 'salida':
+            efecto = -cantidad
+        elif tipo == 'retorno':
+            # Solo el retorno reutilizable sumó al stock del material original. El
+            # reciclable entró como material reciclado (movimientos aparte), el
+            # desecho no tocó el inventario y el importado de Excel tampoco.
+            importado = not movement.condition_on_return and (movement.notes or '').startswith('Importado desde Excel')
+            reutilizable = (movement.condition_on_return or 'reutilizable') in ('reutilizable', 'bueno')
+            efecto = cantidad if reutilizable and not importado else 0
+        elif tipo in ('entrada', 'ajuste', 'devolucion', 'produccion'):
+            efecto = cantidad   # en ajustes la cantidad ya trae su signo
+        else:
+            efecto = 0
 
-        # Eliminar movimiento
+        # Primero las capas de costo: si no se puede anular, no se toca nada.
+        costeo.anular_movimiento(movement, efecto, current_user.id)
+        material.current_stock = (material.current_stock or 0) - efecto
+
+        # Revertir quantity_delivered en el RequestItem asociado (si es de requisición)
+        if tipo == 'salida' and movement.reference_type == 'requisicion' and movement.fp_code:
+            project = Project.query.filter_by(fp_code=movement.fp_code).first()
+            if project:
+                department = movement.area  # guardado en campo 'area'
+                req_item = db.session.query(RequestItem)\
+                    .join(Request)\
+                    .filter(
+                        Request.project_id == project.id,
+                        Request.department == department,
+                        RequestItem.material_id == movement.material_id
+                    ).first()
+                if req_item and req_item.quantity_delivered:
+                    req_item.quantity_delivered = max(0, (req_item.quantity_delivered or 0) - cantidad)
+                    # Actualizar status del item si ya no está totalmente entregado
+                    if req_item.item_status == 'entregado' and req_item.quantity_delivered < req_item.quantity_requested:
+                        req_item.item_status = 'abastecido'
+                    recalculate_request_status(req_item.request)
+
+        # Sale del listado, pero su contenido queda en stock_movement_archive.
+        log_change('stock_movement', movement.id, 'DELETE', {},
+                   notes=f'{tipo} de {cantidad:g} {material.unit} de {material.name} anulada')
         db.session.delete(movement)
         db.session.commit()
 
@@ -8840,11 +8757,15 @@ VALID_CODES = {
     "ALM-34EF56": "almacenista",
     "ADM-7890AA": "admin",
     "JEF-5678BB": "jefe_area",
+    "AUD-2F6496": "auditor",
+    "ALA-DBA787": "almacenista_admin",
+    "COM-6F025F": "ejecutivo_compras",
 }
 
 # Mapa para reconstruir el código desde el rol elegido en el modal
 ROLE_PREFIX = {"requisitador": "REQ", "almacenista": "ALM", "admin": "ADM",
-               "jefe_area": "JEF"}
+               "jefe_area": "JEF", "auditor": "AUD", "almacenista_admin": "ALA",
+               "ejecutivo_compras": "COM"}
 
 def _normalize_full_code(selected_role: str, code_input: str) -> str:
     """
@@ -8869,13 +8790,13 @@ def manage_verification_codes():
         qty  = int(request.form.get('qty', 1))
         days = int(request.form.get('days', 30))
 
-        if role not in ('requisitador','almacenista','admin'):
+        if role not in ROLE_PREFIX:
             return jsonify({'success': False, 'message': 'Rol inválido'})
 
         new_codes = []
         for _ in range(qty):
             # Prefijo por rol y token cortito
-            prefix = {'requisitador':'REQ','almacenista':'ALM','admin':'ADM'}[role]
+            prefix = ROLE_PREFIX[role]
             token  = secrets.token_hex(3).upper()  # 6 hex = 3 bytes
             code   = f"{prefix}-{token}"
             vc = VerificationCode(
@@ -8888,8 +8809,7 @@ def manage_verification_codes():
         db.session.commit()
         return jsonify({'success': True, 'codes': new_codes})
 
-    codes = VerificationCode.query.order_by(VerificationCode.created_at.desc()).limit(50).all()
-    return render_template('manage_codes.html', codes=codes)
+    return redirect(url_for('admin_users_and_codes'))
 
 
 # Función para migrar datos existentes (si es necesario)
@@ -8922,6 +8842,7 @@ def migrate_existing_data():
 
 @app.route('/api/consumibles', methods=['POST'])
 @login_required
+@permission_required('manage_materials')
 def create_consumible():
     """Crear un nuevo consumible"""
     try:
@@ -8959,6 +8880,7 @@ def create_consumible():
         )
 
         db.session.add(consumible)
+        db.session.flush()   # el movimiento inicial necesita el id
 
         # Si tiene stock inicial, crear movimiento de entrada
         initial_stock = float(request.form.get('current_stock', 0))
@@ -8989,6 +8911,7 @@ def create_consumible():
 
 @app.route('/api/consumibles/add-stock', methods=['POST'])
 @login_required
+@permission_required('register_movements')
 def add_consumible_stock():
     """Agregar stock a un consumible"""
     try:
@@ -9040,6 +8963,7 @@ def add_consumible_stock():
 
 @app.route('/api/consumibles/consume', methods=['POST'])
 @login_required
+@permission_required('register_movements')
 def consume_stock():
     """Consumir stock de un consumible"""
     try:
@@ -9053,7 +8977,7 @@ def consume_stock():
             return jsonify({'success': False, 'message': 'Datos inválidos'})
 
         # Buscar el consumible
-        consumible = Material.query.filter_by(id=material_id, is_consumible=True).first()
+        consumible = next((m for m in tomar_materiales([material_id]).values() if m.is_consumible), None)
         if not consumible:
             return jsonify({'success': False, 'message': 'Consumible no encontrado'})
 
@@ -9099,149 +9023,64 @@ def consume_stock():
         db.session.rollback()
         return jsonify({'success': False, 'message': f'Error al registrar consumo: {str(e)}'})
 
+def _pedir_reposicion(consumible, nota):
+    """Solicitud de Compra directa para llevar un consumible a su máximo. None si
+    ya tiene una abierta o no le falta nada."""
+    abierta = PurchaseRequest.query.filter(PurchaseRequest.material_id == consumible.id,
+                                           PurchaseRequest.status.notin_(solicitudes.CERRADAS)).first()
+    falta = round((consumible.max_stock or 0) - (consumible.current_stock or 0), 4)
+    if abierta or falta <= 0:
+        return None
+    return solicitudes.crear(
+        cantidad=falta, unidad=consumible.unit, descripcion=consumible.name, tipo='consumible',
+        usuario_id=current_user.id, material_id=consumible.id,
+        notes=f'{nota}. Existencia: {consumible.current_stock:g} de {consumible.max_stock:g} {consumible.unit}')
+
+
 @app.route('/api/consumibles/<int:consumible_id>/urgent-order', methods=['POST'])
 @login_required
+@permission_required('purchase_requests_create')
 def create_urgent_order(consumible_id):
-    """Crear orden de compra urgente para un consumible"""
-    try:
-        consumible = Material.query.filter_by(id=consumible_id, is_consumible=True).first()
-        if not consumible:
-            return jsonify({'success': False, 'message': 'Consumible no encontrado'})
+    """Solicitud de compra urgente para un consumible."""
+    consumible = Material.query.filter_by(id=consumible_id, is_consumible=True).first()
+    if not consumible:
+        return jsonify({'success': False, 'message': 'Consumible no encontrado'})
+    sol = _pedir_reposicion(consumible, 'URGENTE: existencia crítica')
+    if not sol:
+        return jsonify({'success': False, 'message': 'Este consumible ya tiene una solicitud de compra abierta '
+                                                     'o está en su máximo'})
+    db.session.commit()
+    return jsonify({'success': True, 'message': f'Solicitud de compra {sol.request_number} creada',
+                    'order_number': sol.request_number, 'quantity': sol.quantity})
 
-        # Verificar si ya existe una solicitud pendiente
-        existing_request = PurchaseRequest.query.filter_by(
-            material_id=consumible_id,
-            status='pendiente'
-        ).first()
-
-        if existing_request:
-            return jsonify({
-                'success': False,
-                'message': 'Ya existe una solicitud de compra pendiente para este consumible'
-            })
-
-        # Calcular cantidad a solicitar (hasta el stock máximo)
-        quantity_needed = consumible.max_stock - consumible.current_stock
-
-        # Crear solicitud de compra urgente
-        from utils import generate_purchase_request_number
-        request_number = generate_purchase_request_number()
-
-        purchase_request = PurchaseRequest(
-            request_number=request_number,
-            material_id=consumible_id,
-            quantity=quantity_needed,
-            requested_by=current_user.id,
-            status='urgente',  # Estado especial para órdenes urgentes
-            notes=f'ORDEN URGENTE - Stock crítico: {consumible.current_stock} {consumible.unit}. Consumible: {consumible.name}'
-        )
-
-        db.session.add(purchase_request)
-        db.session.commit()
-
-        return jsonify({
-            'success': True,
-            'message': f'Orden de compra urgente {request_number} creada',
-            'order_number': request_number,
-            'quantity': quantity_needed
-        })
-
-    except Exception as e:
-        db.session.rollback()
-        return jsonify({'success': False, 'message': f'Error al crear orden urgente: {str(e)}'})
 
 @app.route('/api/consumibles/bulk-purchase-order', methods=['POST'])
 @login_required
+@permission_required('purchase_requests_create')
 def create_bulk_purchase_order():
-    """Crear orden de compra masiva para consumibles críticos"""
-    try:
-        # Buscar todos los consumibles con stock crítico
-        critical_consumibles = Material.query.filter(
-            Material.is_consumible == True,
-            Material.current_stock <= Material.min_stock
-        ).all()
+    """Una solicitud de compra por cada consumible en su mínimo o por debajo."""
+    criticos = Material.query.filter(Material.is_consumible == True, Material.is_active == True,
+                                     Material.current_stock <= Material.min_stock).all()
+    creadas = [s for s in (_pedir_reposicion(c, 'Reposición de consumibles críticos') for c in criticos) if s]
+    if not creadas:
+        return jsonify({'success': False, 'message': 'No hay consumibles críticos sin solicitud de compra'})
+    db.session.commit()
+    return jsonify({'success': True, 'items_count': len(creadas),
+                    'message': f'{len(creadas)} solicitud(es) de compra creadas',
+                    'orders': [{'order_number': s.request_number, 'consumible': s.description,
+                                'quantity': s.quantity} for s in creadas]})
 
-        if not critical_consumibles:
-            return jsonify({
-                'success': False,
-                'message': 'No hay consumibles críticos que requieran pedido'
-            })
-
-        # Crear solicitudes de compra para cada consumible crítico
-        from utils import generate_purchase_request_number
-        orders_created = []
-        total_items = 0
-        total_cost = 0
-
-        for consumible in critical_consumibles:
-            # Verificar que no tenga ya una solicitud pendiente
-            existing = PurchaseRequest.query.filter_by(
-                material_id=consumible.id,
-                status__in=['pendiente', 'urgente']
-            ).first()
-
-            if existing:
-                continue
-
-            quantity_needed = consumible.max_stock - consumible.current_stock
-            item_cost = quantity_needed * (consumible.unit_cost or 0)
-
-            request_number = generate_purchase_request_number()
-
-            purchase_request = PurchaseRequest(
-                request_number=request_number,
-                material_id=consumible.id,
-                quantity=quantity_needed,
-                requested_by=current_user.id,
-                status='pendiente',
-                purchase_cost=item_cost,
-                notes=f'Orden masiva - Stock: {consumible.current_stock}/{consumible.max_stock} {consumible.unit}'
-            )
-
-            db.session.add(purchase_request)
-            orders_created.append({
-                'order_number': request_number,
-                'consumible': consumible.name,
-                'quantity': quantity_needed,
-                'cost': item_cost
-            })
-
-            total_items += 1
-            total_cost += item_cost
-
-        if not orders_created:
-            return jsonify({
-                'success': False,
-                'message': 'Todos los consumibles críticos ya tienen solicitudes pendientes'
-            })
-
-        db.session.commit()
-
-        # Generar número de orden maestra
-        master_order = f"ORD-MASIVA-{now_mx().strftime('%Y%m%d%H%M%S')}"
-
-        return jsonify({
-            'success': True,
-            'message': f'Orden de compra masiva creada con {total_items} elementos',
-            'master_order': master_order,
-            'items_count': total_items,
-            'total_cost': total_cost,
-            'orders': orders_created,
-            'order_url': f'/api/consumibles/purchase-order/{master_order}/pdf'
-        })
-
-    except Exception as e:
-        db.session.rollback()
-        return jsonify({'success': False, 'message': f'Error al crear orden masiva: {str(e)}'})
 
 @app.route('/api/consumibles/export')
 @login_required
+@permission_required('view_costs')
 def export_consumibles():
     """Exportar lista de consumibles"""
     try:
         consumibles = Material.query.filter_by(is_consumible=True).all()
 
         # Crear datos para exportar
+        valores = costeo.valor_inventario([c.id for c in consumibles])
         export_data = []
         for consumible in consumibles:
             # Calcular estado
@@ -9274,7 +9113,7 @@ def export_consumibles():
                 'Estado': estado,
                 'Próximo Pedido': proximo_pedido,
                 'Costo Unitario': consumible.unit_cost or 0,
-                'Valor Total Stock': (consumible.current_stock * (consumible.unit_cost or 0)),
+                'Valor Total Stock': round(valores.get(consumible.id, 0), 2),
                 'Último Movimiento': consumible.last_movement.strftime('%d/%m/%Y') if consumible.last_movement else 'Nunca',
                 'Cantidad a Pedir': max(0, consumible.max_stock - consumible.current_stock),
                 'Costo Reposición': max(0, consumible.max_stock - consumible.current_stock) * (consumible.unit_cost or 0)
@@ -9293,11 +9132,13 @@ def export_consumibles():
 
 @app.route('/api/consumibles/statistics')
 @login_required
+@permission_required('view_costs')
 def consumibles_statistics():
     """Obtener estadísticas de consumibles"""
     try:
         consumibles = Material.query.filter_by(is_consumible=True).all()
 
+        valores = costeo.valor_inventario([c.id for c in consumibles])
         total_consumibles = len(consumibles)
         critical_count = 0
         low_count = 0
@@ -9330,7 +9171,7 @@ def consumibles_statistics():
                 normal_count += 1
 
             # Calcular valores
-            total_value += consumible.current_stock * (consumible.unit_cost or 0)
+            total_value += valores.get(consumible.id, 0)
             monthly_consumption_cost += (consumible.min_stock or 0) * (consumible.unit_cost or 0)
 
             # Estadísticas por categoría
@@ -9343,7 +9184,7 @@ def consumibles_statistics():
                 }
 
             category_stats[category]['count'] += 1
-            category_stats[category]['value'] += consumible.current_stock * (consumible.unit_cost or 0)
+            category_stats[category]['value'] += valores.get(consumible.id, 0)
 
             if consumible.current_stock <= consumible.min_stock:
                 category_stats[category]['critical'] += 1
@@ -9688,12 +9529,13 @@ def api_cut_fabric_roll():
             fp_code = ''
 
         # Ajuste de inventario solo para admins
-        if reason == 'ajuste' and current_user.role != 'admin':
+        if reason == 'ajuste' and not has_perm(current_user, 'warehouse_admin'):
             return jsonify({'success': False, 'message': 'Solo los administradores pueden hacer ajustes de inventario'}), 403
 
-        roll = FabricRoll.query.get(roll_id)
+        roll = FabricRoll.query.filter_by(id=roll_id).with_for_update().populate_existing().first()
         if not roll:
             return jsonify({'success': False, 'message': 'Rollo no encontrado'}), 404
+        tomar_materiales([roll.material_id])
 
         # Calcular límite según motivo
         max_allowed = roll.remaining_length or 0
@@ -9881,7 +9723,7 @@ def api_update_fabric_roll():
 
 @app.route('/api/fabric-rolls/<int:roll_id>', methods=['DELETE'])
 @login_required
-@role_required('admin')
+@permission_required('warehouse_admin')
 def api_delete_fabric_roll(roll_id):
     try:
         roll = FabricRoll.query.get(roll_id)
@@ -10253,7 +10095,7 @@ def admin_codes_reseed():
 def admin_user_set_role(user_id):
     try:
         role = (request.form.get('role') or '').strip()
-        if role not in ('requisitador', 'almacenista', 'admin', 'jefe_area'):
+        if role not in ROLE_PERMISSIONS:
             return jsonify({'success': False, 'message': 'Rol inválido'}), 400
 
         u = User.query.get_or_404(user_id)
@@ -10332,15 +10174,18 @@ def admin_user_reset_password(user_id):
 @app.route('/api/fabric-rolls/export')
 @login_required
 def api_export_fabric_rolls():
-    # Requisitadores no pueden exportar el inventario de rollos
-    if current_user.role == 'requisitador':
+    # El inventario de rollos lo exportan almacén y quien ve importes
+    if not (has_perm(current_user, 'register_movements') or has_perm(current_user, 'view_costs')):
         flash('No tiene permisos para exportar el inventario de rollos de tela.', 'warning')
         return redirect(url_for('fabric_rolls'))
     try:
         rolls = FabricRoll.query.join(Material).all()
+        ve_costos = has_perm(current_user, 'view_costs')
+        costos = costos_por_metro({r.material for r in rolls}) if ve_costos else {}
         data = []
         for r in rolls:
-            unit_cost = r.material.unit_cost or 0
+            valor = ({'Valor ($)': round((r.remaining_length or 0) * costos.get(r.material_id, 0), 2)}
+                     if ve_costos else {})
             data.append({
                 'Rollo': r.roll_number,
                 'Material': r.material.code,
@@ -10349,8 +10194,7 @@ def api_export_fabric_rolls():
                 'Disponible (m)': r.remaining_length,
                 'Ancho (cm)': r.width,
                 'Estado': r.status,
-                'Valor ($)': (r.remaining_length or 0) * unit_cost,
-                'Notas': r.notes or ''
+                **valor
             })
         df = pd.DataFrame(data)
         timestamp = now_mx().strftime('%Y%m%d_%H%M%S')
@@ -11902,7 +11746,20 @@ def deliver_tool_reservation(reservation_id):
 
 
 
-# Comando para ejecutar desde la línea de comandos
+# ===== PROCESO DE ADQUISICIÓN =====
+# Lo que los módulos de adquisiciones/ necesitan de aquí. Se lo pasa app.py porque
+# importarlo desde allá volvería a ejecutar este archivo cuando corre como script.
+app.extensions['ad17'] = {'remote_db': remote_db, 'recalcular_requisicion': recalculate_request_status}
+adquisiciones.registrar(app)
+
+
+@app.errorhandler(Rechazo)
+def rechazo(e):
+    """Una regla del proceso impidió la operación: se deshace y se explica por qué."""
+    db.session.rollback()
+    return jsonify({'success': False, 'message': str(e)}), e.codigo
+
+
 # Comando para ejecutar desde la línea de comandos
 if __name__ == '__main__':
     import sys

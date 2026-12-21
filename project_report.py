@@ -3,8 +3,12 @@ from datetime import date, datetime
 from decimal import Decimal
 
 
-def read_project_report(engine, fp_code):
+def read_project_report(engine, fp_code, sin_candados=False):
     """Consume todos los result sets, incluido el vacío final de MySQL CALL.
+
+    sin_candados: el procedimiento llena tablas temporales con INSERT/CREATE … SELECT y,
+    con el aislamiento de fábrica, eso bloquea los movimientos y materiales que lee.
+    READ COMMITTED (solo para esta transacción) lo evita.
 
     La conexión pertenece a esta lectura: las tablas temporales del procedimiento
     y el cursor nunca se comparten entre solicitudes HTTP.
@@ -13,6 +17,8 @@ def read_project_report(engine, fp_code):
     try:
         cursor = connection.cursor()
         try:
+            if sin_candados:
+                cursor.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
             cursor.execute('CALL sp_resumen_fp(%s)', (fp_code,))
             results = []
             while True:
@@ -130,12 +136,12 @@ def parse_fp_availability(rows, area=None):
     return {'by_id': por_id, 'by_code': por_codigo, 'by_name': por_nombre}
 
 
-def read_fp_availability(engine, fp_code, area=None):
+def read_fp_availability(engine, fp_code, area=None, sin_candados=False):
     """Tercer result set de sp_resumen_fp: lo que se puede sacar de almacén.
 
     Es el tope oficial de una salida. Se consulta aquí y no se recalcula en la
     app para que almacén y el procedimiento no puedan discrepar.
     Devuelve (índices, filas_crudas).
     """
-    rows = read_project_report(engine, fp_code).get('availability', [])
+    rows = read_project_report(engine, fp_code, sin_candados).get('availability', [])
     return parse_fp_availability(rows, area=area), rows

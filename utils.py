@@ -91,20 +91,6 @@ def generate_request_number():
     
     return f"REQ-{today.strftime('%Y%m%d')}-{count + 1:04d}"
 
-def generate_purchase_request_number():
-    """
-    Genera un número único de solicitud de compra
-    """
-    today = now_mx()
-    # Importar aquí para evitar circular imports
-    from app import PurchaseRequest
-    
-    count = PurchaseRequest.query.filter(
-        PurchaseRequest.created_at >= today.replace(hour=0, minute=0, second=0, microsecond=0)
-    ).count()
-    
-    return f"COMP-{today.strftime('%Y%m%d')}-{count + 1:04d}"
-
 def check_materials_without_movement(months=6):
     """
     Encuentra materiales sin movimiento en los últimos X meses
@@ -288,41 +274,6 @@ def export_movements_report(start_date=None, end_date=None):
         })
     
     return report_data
-
-def create_purchase_alert(material):
-    """
-    Crea una alerta de compra para un material con stock bajo
-    """
-    # Importar aquí para evitar circular imports
-    from app import PurchaseRequest, db, current_user
-    
-    # Verificar si ya existe una solicitud pendiente
-    existing_request = PurchaseRequest.query.filter_by(
-        material_id=material.id,
-        status='pendiente'
-    ).first()
-    
-    if existing_request:
-        return False, "Ya existe una solicitud de compra pendiente para este material"
-    
-    # Calcular cantidad sugerida (hasta el stock máximo)
-    suggested_quantity = material.max_stock - material.current_stock
-    
-    # Crear solicitud de compra
-    request_number = generate_purchase_request_number()
-    
-    purchase_request = PurchaseRequest(
-        request_number=request_number,
-        material_id=material.id,
-        quantity=suggested_quantity,
-        requested_by=current_user.id,
-        notes=f"Solicitud automática - Stock bajo: {material.current_stock} {material.unit}"
-    )
-    
-    db.session.add(purchase_request)
-    db.session.commit()
-    
-    return True, f"Solicitud de compra {request_number} creada"
 
 def backup_database():
     """

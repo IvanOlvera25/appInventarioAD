@@ -88,7 +88,7 @@
                             <label class="form-label">Costo Unitario</label>
                             <div class="input-group">
                                 <span class="input-group-text">$</span>
-                                <input type="number" class="form-control" name="unit_cost" step="0.01" min="0">
+                                <input type="number" class="form-control" name="unit_cost" step="any" min="0">
                             </div>
                         </div>
                     </div>
@@ -96,14 +96,14 @@
                     <!-- Opciones de Tela (condicional) -->
                     <div class="card bg-light mb-3" id="fabricOptions" style="display:none;">
                         <div class="card-header">
-                            <h6 class="mb-0"><i class="fas fa-ruler me-2"></i>Opciones de Tela</h6>
+                            <h6 class="mb-0"><i class="fas fa-ruler me-2"></i>Medidas</h6>
                         </div>
                         <div class="card-body">
                             <div class="row">
                                 <div class="col-md-6">
-                                    <label class="form-label">Ancho de Tela (m)</label>
-                                    <input type="number" class="form-control" name="fabric_width" step="0.1" min="0"
-                                        placeholder="Ej: 150">
+                                    <label class="form-label">Ancho (m)</label>
+                                    <input type="number" class="form-control" name="fabric_width" step="any" min="0"
+                                        placeholder="Ej: 1.50">
                                 </div>
                             </div>
                         </div>
@@ -289,6 +289,9 @@
         return FABRIC_KEYWORDS.some(k => v.includes(k));
     }
 
+    // El ancho sirve para convertir m ↔ m² al cotizar; solo lo usan Telas y Aluminio-Metal.
+    const admiteAncho = value => isFabricCategory(value) || /aluminio|metal/i.test(value || '');
+
     function selectUnitMetros(unitSelect) {
         // Prioridad 1: valor exacto
         for (let i = 0; i < unitSelect.options.length; i++) {
@@ -338,7 +341,7 @@
         const fabricOptions = document.getElementById('fabricOptions');
         const unitSelect    = document.getElementById('unitSelect');
 
-        fabricOptions.style.display = isFabric ? 'block' : 'none';
+        fabricOptions.style.display = isFabric || admiteAncho(option.value) ? 'block' : 'none';
 
         if (isFabric) {
             lockUnitForFabric(unitSelect);

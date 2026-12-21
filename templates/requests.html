@@ -1,5 +1,6 @@
 <!-- templates/requests.html -->
 {% extends "base.html" %}
+{% import "partials/adquisiciones.html" as aq %}
 
 {% block page_title %}Gestión de Requisiciones{% endblock %}
 
@@ -334,7 +335,7 @@
                                         </td>
                                         <td>
                                             <strong>{{ req.project.name }}</strong><br>
-                                            <small class="text-muted">{{ req.project.fp_code }}</small>
+                                            <small>{{ aq.fp(req.project.fp_code) }}</small>
                                         </td>
                                         <td>
                                             {% set dept_colors = {
@@ -378,7 +379,7 @@
                                                     data-bs-target="#requestDetailModal">
                                                     <i class="fas fa-eye"></i>
                                                 </button>
-                                                {% if current_user.role in ['admin', 'almacenista'] or (current_user.role == 'requisitador' and req.user_id == current_user.id) %}
+                                                {% if has_perm('supply_requisitions') or (has_perm('create_requisition') and req.user_id == current_user.id) %}
                                                 <a href="{{ url_for('edit_request', id=req.id) }}"
                                                     class="btn btn-outline-warning" title="Editar">
                                                     <i class="fas fa-edit"></i>
@@ -758,7 +759,7 @@
                             <tr><td class="fw-bold" style="width: 140px;">No. Requisición:</td><td>${req.request_number}</td></tr>
                             <tr><td class="fw-bold">Solicitante:</td><td>${req.user.username}</td></tr>
                             <tr><td class="fw-bold">Cliente:</td><td>${req.client || '<span class="text-muted fst-italic">No especificado</span>'}</td></tr>
-                            <tr><td class="fw-bold">Proyecto:</td><td>${req.project.fp_code} - ${req.project.name}</td></tr>
+                            <tr><td class="fw-bold">Proyecto:</td><td>${AD.fp(req.project.fp_code)} - ${req.project.name}</td></tr>
                             <tr><td class="fw-bold">Depto / Área:</td><td>${req.department || '-'} / ${req.area || '-'}</td></tr>
                             <tr><td class="fw-bold">Estado:</td><td><span class="badge bg-${getStatusColor(req.status)}">${capitalizeFirst(req.status)}</span></td></tr>
                             ${req.is_incident ? `<tr><td class="fw-bold text-danger">Incidencia:</td><td><span class="badge bg-danger">SÍ ${req.incident_id ? '(' + req.incident_id + ')' : ''}</span></td></tr>` : ''}

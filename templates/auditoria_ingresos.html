@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% import "partials/adquisiciones.html" as aq %}
+{% block title %}Auditoría de Ingresos - AD SOLUTIONS{% endblock %}
+{% block page_title %}Auditoría de Ingresos{% endblock %}
+
+{% block content %}
+<div class="aq" id="auditoria">
+    <div class="aq-kpis" data-kpis></div>
+    <div class="aq-panel">
+        {{ aq.pestanas([('pendientes', 'Pendientes'), ('todas', 'Todas'), ('completadas', 'Completadas')]) }}
+        <div class="aq-filtros">
+            <select class="form-select" data-filtro="proveedor" aria-label="Proveedor">
+                <option value="">Todos los proveedores</option>
+                {% for id, nombre in proveedores %}<option value="{{ id }}">{{ nombre }}</option>{% endfor %}
+            </select>
+            <div class="buscar"><i class="fas fa-hashtag"></i><input type="search" class="form-control" data-filtro="fp" placeholder="FP, cliente, proyecto, vendedor o líder" aria-label="Buscar por FP"></div>
+            <div class="buscar"><i class="fas fa-search"></i><input type="search" class="form-control" data-filtro="material" placeholder="Material, por nombre o código" aria-label="Buscar por material"></div>
+            {{ aq.filtro('orden', 'Ordenar', [('', 'Orden sugerido'), ('fecha_asc', 'Fecha estimada ↑'), ('fecha_desc', 'Fecha estimada ↓'), ('oc_desc', 'Orden más reciente'), ('oc_asc', 'Orden más antigua'), ('proveedor', 'Proveedor')]) }}
+        </div>
+        <div data-lista></div>
+        <div data-paginas></div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>window.PAGINA = { ubicaciones: {{ ubicaciones|tojson }}, telas: {{ ubicacion_telas|tojson }} };</script>
+<script src="{{ estatico('js/auditoria.js') }}"></script>
+{% endblock %}

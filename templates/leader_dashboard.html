@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "partials/adquisiciones.html" as aq %}
 
 {% block page_title %}Panel de Líder{% endblock %}
 
@@ -132,7 +133,7 @@
                 <td>
                   {% if request.project %}
                   <strong>{{ request.project.name }}</strong><br>
-                  <small class="text-muted">{{ request.project.fp_code }}</small>
+                  {{ aq.fp(request.project.fp_code) }}
                   {% if request.project.delivery_date %}
                   <br><small class="text-info">Entrega: {{ request.project.delivery_date.strftime('%d/%m/%Y') }}</small>
                   {% endif %}
@@ -290,7 +291,7 @@
           <div class="timeline-item">
             <div class="timeline-marker bg-primary"></div>
             <div class="timeline-content">
-              <h6 class="mb-1">{{ p.fp_code }}</h6>
+              <h6 class="mb-1">{{ aq.fp(p.fp_code) }}</h6>
               <p class="mb-1 text-muted">{{ p.name }}</p>
               {% if p.delivery_date %}
               <small class="text-muted">Entrega: {{ p.delivery_date.strftime('%d/%m/%Y') }}</small>
@@ -326,7 +327,7 @@
           <i class="fas fa-dollar-sign me-1"></i>Revisar Presupuesto
         </button>
         <button class="btn btn-warning" onclick="setDepartmentGoals()">
-          <i class="fas fa-target me-1"></i>Establecer Metas
+          <i class="fas fa-bullseye me-1"></i>Establecer Metas
         </button>
         <button class="btn btn-secondary" onclick="viewPerformanceMetrics()">
           <i class="fas fa-chart-line me-1"></i>Métricas Rendimiento
@@ -577,7 +578,7 @@
             <table class="table table-sm">
               <tr><td><strong>No. Requisición:</strong></td><td>${data.request_number}</td></tr>
               <tr><td><strong>Solicitante:</strong></td><td>${data.user.username} (${data.user.email})</td></tr>
-              <tr><td><strong>Proyecto:</strong></td><td>${data.project.fp_code} - ${data.project.name}</td></tr>
+              <tr><td><strong>Proyecto:</strong></td><td>${AD.fp(data.project.fp_code)} ${AD.esc(data.project.name)}</td></tr>
               <tr><td><strong>Departamento:</strong></td><td>${data.department || '-'}</td></tr>
               <tr><td><strong>Área:</strong></td><td>${data.area || '-'}</td></tr>
               <tr><td><strong>Tipo:</strong></td><td>${data.request_type === 'venta' ? 'Venta' : 'Renta'}</td></tr>

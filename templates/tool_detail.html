@@ -1,5 +1,6 @@
 <!-- templates/tool_detail.html -->
 {% extends "base.html" %}
+{% import "partials/adquisiciones.html" as aq %}
 
 {% block page_title %}{{ tool.code }} — {{ tool.name }}{% endblock %}
 
@@ -227,7 +228,7 @@
                                         </td>
                                         <td class="small">
                                             {{ loan.area or '—' }}
-                                            {% if loan.fp_code %}<br><span class="badge bg-light text-dark border">{{ loan.fp_code }}</span>{% endif %}
+                                            {% if loan.fp_code %}<br>{{ aq.fp(loan.fp_code) }}{% endif %}
                                         </td>
                                         <td class="small">{{ loan.checkout_date.strftime('%d/%m/%Y %H:%M') }}</td>
                                         <td class="small">

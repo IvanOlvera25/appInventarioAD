@@ -72,6 +72,14 @@
                         </div>
                     </div>
 
+                    {% if has_perm('view_costs') %}
+                    <div class="mb-3">
+                        <label class="form-label" for="unitCost">Costo por {{ material.unit }}, sin IVA (opcional)</label>
+                        <input type="number" class="form-control" name="unit_cost" id="unitCost" step="any" min="0"
+                            placeholder="Vacío = costo de referencia del material">
+                    </div>
+                    {% endif %}
+
                     <div class="mb-3">
                         <label class="form-label">Notas</label>
                         <textarea class="form-control" name="notes" rows="2"

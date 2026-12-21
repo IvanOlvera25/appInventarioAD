@@ -50,6 +50,9 @@ class User(UserMixin, db.Model):
             'almacenista':  'Almacenista',
             'admin':        'Administrador',
             'jefe_area':    'Jefe de Área',
+            'auditor':           'Auditor',
+            'almacenista_admin': 'Almacenista Admin',
+            'ejecutivo_compras': 'Ejecutivo de Compras',
         }.get(self.role, (self.role or '').replace('_', ' ').title())
 
 class Department(db.Model):
@@ -68,6 +71,8 @@ class Project(db.Model):
     assembly_date = db.Column(db.Date, nullable=False)
     analysis_date = db.Column(db.Date) # Fecha analisis
     client = db.Column(db.String(150)) # Cliente del proyecto
+    seller = db.Column(db.String(200)) # Vendedor (viene de AD17_Proyectos)
+    leader = db.Column(db.String(200)) # Líder de proyecto (viene de AD17_Proyectos)
     status = db.Column(db.String(50), default='activo')
     created_at = db.Column(db.DateTime, default=now_mx)
 
@@ -263,54 +268,76 @@ class StockMovement(db.Model):
 
 
 class PurchaseRequest(db.Model):
-    """Una compra pendiente. Es la fuente de verdad de cuánto material hay que
-    comprar para una requisición; sustituye a RequestItem.quantity_to_purchase,
-    que no permitía fecha límite ni seguimiento de estado por compra.
+    """Solicitud de compra de un solo artículo o servicio.
+
+    Nace del análisis de existencias de un renglón de requisición o directamente
+    en Solicitudes de Compra (entonces request_id y request_item_id van en NULL).
+    Nunca se borra: si deja de hacer falta, se cancela.
     """
     id = db.Column(db.Integer, primary_key=True)
     request_number = db.Column(db.String(100), unique=True, nullable=False)
-    material_id = db.Column(db.Integer, db.ForeignKey('material.id'), nullable=False)
+    # NULL para servicios y artículos que no están en el catálogo.
+    material_id = db.Column(db.Integer, db.ForeignKey('material.id'), nullable=True)
+    tool_id = db.Column(db.Integer, db.ForeignKey('tool.id'), nullable=True)
+    # Fotografía de lo que se pidió, para que el historial no cambie con el catálogo.
+    description = db.Column(db.String(255))
+    item_type = db.Column(db.String(30), default='material')  # material|consumible|herramienta|servicio
     quantity = db.Column(db.Float, nullable=False)
+    unit = db.Column(db.String(50))
     requested_by = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    # pendiente | en_orden | parcial | entregada | cancelada. Lo recalcula
+    # adquisiciones.solicitudes a partir de las asignaciones.
     status = db.Column(db.String(50), default='pendiente')
     purchase_cost = db.Column(db.Float)
     supplier = db.Column(db.String(200))
+    supplier_id = db.Column(db.Integer, nullable=True)
     purchase_date = db.Column(db.Date)
     notes = db.Column(db.Text)
     created_at = db.Column(db.DateTime, default=now_mx)
+    updated_by = db.Column(db.Integer, nullable=True)
 
     # Origen de la compra: la requisición y el renglón que la provocaron.
     request_id      = db.Column(db.Integer, db.ForeignKey('request.id'), nullable=True)
     request_item_id = db.Column(db.Integer, db.ForeignKey('request_item.id'), nullable=True)
-    # Fecha límite de entrega del material comprado.
+    # FP de una solicitud directa. Si viene de requisición, manda el proyecto de esta.
+    fp_code         = db.Column(db.String(100), nullable=True)
+    # Fecha requerida más próxima de las programadas.
     deadline        = db.Column(db.Date, nullable=True)
-    # Estado del catálogo editable (PurchaseStatus). 'status' se conserva por
-    # compatibilidad con las compras anteriores a este catálogo.
+    # Catálogo anterior de estados; se conserva solo por el historial.
     status_id       = db.Column(db.Integer, db.ForeignKey('purchase_status.id'), nullable=True)
     updated_at      = db.Column(db.DateTime, default=now_mx, onupdate=now_mx)
 
+    cancelled_by           = db.Column(db.Integer, nullable=True)
+    cancelled_at           = db.Column(db.DateTime, nullable=True)
+    cancellation_reason_id = db.Column(db.Integer, nullable=True)
+    cancellation_notes     = db.Column(db.Text)
+
     material = db.relationship('Material', backref='purchase_requests')
+    tool = db.relationship('Tool')
     requester = db.relationship('User', backref='purchase_requests')
     request = db.relationship('Request', backref='purchases')
     item = db.relationship('RequestItem', backref='purchases')
-    status_ref = db.relationship('PurchaseStatus', backref='purchases')
+
+    ESTADOS = {
+        'pendiente': 'Sin orden', 'en_orden': 'En orden', 'parcial': 'Entrega parcial',
+        'entregada': 'Entregada', 'cancelada': 'Cancelada',
+    }
 
     @property
     def status_label(self):
-        if self.status_ref:
-            return self.status_ref.name
-        return (self.status or 'pendiente').replace('_', ' ').capitalize()
-
-    @property
-    def status_color(self):
-        return self.status_ref.color if self.status_ref else 'secondary'
+        return self.ESTADOS.get(self.status or 'pendiente', (self.status or '').capitalize())
 
     @property
     def is_closed(self):
         """Una compra cerrada ya no aparece como pendiente."""
-        if self.status_ref:
-            return bool(self.status_ref.is_final)
-        return (self.status or '') in ('completada', 'recibida', 'cancelada')
+        return self.status in ('entregada', 'cancelada')
+
+    @property
+    def project_fp(self):
+        """FP efectiva: la de la requisición de origen o la capturada directo."""
+        if self.request and self.request.project:
+            return self.request.project.fp_code
+        return self.fp_code or None
 
 # --- NUEVO: Alertas del sistema persistentes ---
 class SystemAlert(db.Model):

@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% import "partials/adquisiciones.html" as aq %}
+{% block title %}Proveedores - AD SOLUTIONS{% endblock %}
+{% block page_title %}Proveedores{% endblock %}
+
+{% block content %}
+<div class="aq" id="proveedores">
+    <div class="aq-kpis" data-kpis></div>
+    <div class="aq-botones">
+        <div class="aq-opciones me-auto" role="group" aria-label="Vista">
+            <button type="button" data-vista="tabla" title="Ver como tabla"><i class="fas fa-table-list"></i></button>
+            <button type="button" data-vista="tarjetas" title="Ver como tarjetas"><i class="fas fa-grip"></i></button>
+        </div>
+        <button type="button" class="btn btn-exportar" id="importar" title="Trae los proveedores nuevos y los cambios hechos en la app de Pagos"><i class="fas fa-rotate me-1"></i>Actualizar desde Pagos</button>
+        <button type="button" class="btn btn-exportar" data-exportar><i class="fas fa-file-excel me-1"></i>Exportar</button>
+        <button type="button" class="btn btn-primary" id="nuevoProveedor"><i class="fas fa-plus me-1"></i>Nuevo proveedor</button>
+    </div>
+    <div class="aq-panel">
+        {{ aq.pestanas([('todos', 'Todos'), ('habilitados', 'Habilitados'), ('deshabilitados', 'Deshabilitados')]) }}
+        <div class="aq-filtros">
+            {{ aq.buscar('Buscar nombre, RFC, contacto, teléfono, correo o material') }}
+            <select class="form-select" data-filtro="pago" aria-label="Método de pago">
+                <option value="">Método de pago: todos</option><option value="con">Con método</option><option value="sin">Sin método</option>
+                {% for t in tipos_cuenta if t %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
+            </select>
+            {{ aq.filtro('ordenes', 'Órdenes pendientes', [('', 'Órdenes: todas'), ('entrega', 'Con entregas pendientes'), ('pago', 'Con pagos pendientes')]) }}
+            {{ aq.filtro('orden', 'Ordenar', [('', 'Nombre A–Z'), ('za', 'Nombre Z–A'), ('ordenes', 'Más órdenes')]) }}
+        </div>
+        <div data-lista></div>
+        <div data-paginas></div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>window.PAGINA = { unidades: {{ unidades|list|tojson }}, tipos: {{ tipos_cuenta|list|tojson }} };</script>
+<script src="{{ estatico('js/presentacion-form.js') }}"></script>
+<script src="{{ estatico('js/proveedores.js') }}"></script>
+{% endblock %}

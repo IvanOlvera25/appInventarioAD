@@ -33,11 +33,11 @@
   <div class="tab-pane fade {% if material_type != 'consumibles' %}show active{% endif %}" id="materials-panel"
     role="tabpanel">
     <div class="row mb-4">
-      <div class="{{ 'col-md-12' if current_user.role == 'requisitador' else 'col-md-9' }}">
+      <div class="{{ 'col-md-9' if has_perm('manage_materials') else 'col-md-12' }}">
         <div class="card">
           <div class="card-header d-flex justify-content-between align-items-center py-2">
             <h5 class="mb-0"><i class="fas fa-boxes me-2"></i>Catálogo de Materiales</h5>
-            {% if current_user.role != 'requisitador' %}
+            {% if has_perm('manage_materials') %}
             <div class="btn-group">
               <a href="{{ url_for('add_material') }}" class="btn btn-success btn-sm">
                 <i class="fas fa-plus me-1"></i>Agregar Material
@@ -45,7 +45,7 @@
               <button class="btn btn-info btn-sm" onclick="switchToConsumibles()">
                 <i class="fas fa-battery-half me-1"></i>Ver Consumibles
               </button>
-              {% if current_user.role == 'admin' %}
+              {% if has_perm('warehouse_admin') %}
               {# Fuerza la sincronización con el catálogo remoto sin esperar al ciclo #}
               <button class="btn btn-outline-secondary btn-sm" id="btnSyncRemoto"
                       onclick="sincronizarConRemoto()"
@@ -152,8 +152,8 @@
                     <th class="py-2">Tipo</th>
                     <th class="py-2 text-center">Stock</th>
                     <th class="py-2 text-center">Estado</th>
-                    {% if current_user.role == 'admin' %}
-                    <th class="py-2 text-end">Costo Unit.</th>
+                    {% if has_perm('view_costs') %}
+                    <th class="py-2 text-end">Costo ref.</th>
                     {% endif %}
                     <th class="py-2 text-center">Acciones</th>
                   </tr>
@@ -231,8 +231,8 @@
                       {% endif %}
                     </td>
 
-                    <!-- Costo Unitario (solo Admin) -->
-                    {% if current_user.role == 'admin' %}
+                    <!-- Costo de referencia -->
+                    {% if has_perm('view_costs') %}
                     <td class="py-1 text-end">
                       {% if material.unit_cost %}
                       <span class="text-success">${{ "%.2f"|format(material.unit_cost) }}</span>
@@ -250,13 +250,13 @@
                           data-bs-target="#materialDetailModal">
                           <i class="fas fa-eye"></i>
                         </button>
-                        {% if current_user.role != 'requisitador' %}
+                        {% if has_perm('manage_materials') %}
                         <a class="btn btn-outline-warning btn-sm py-0 px-1" title="Editar"
                           href="{{ url_for('edit_material', material_id=material.id) }}">
                           <i class="fas fa-edit"></i>
                         </a>
                         {% endif %}
-                        {% if current_user.role == 'admin' %}
+                        {% if has_perm('warehouse_admin') %}
                         <button type="button" class="btn btn-outline-success btn-sm py-0 px-1 js-adjust-stock"
                           title="Ajustar stock" data-id="{{ material.id }}" data-name="{{ material.name }}"
                           data-code="{{ material.code }}" data-stock="{{ material.current_stock or 0 }}"
@@ -283,7 +283,7 @@
               <p>{% if search or category or consumibles_filter or reciclables_filter or reciclados_filter or
                 error_stock_filter %}Intenta cambiar los filtros de búsqueda{% else %}Comienza agregando tu primer
                 material{% endif %}</p>
-            {% if not search and not category and current_user.role != 'requisitador' %}
+            {% if not search and not category and has_perm('manage_materials') %}
               <a href="{{ url_for('add_material') }}" class="btn btn-primary">
                 <i class="fas fa-plus me-1"></i>Agregar Primer Material
               </a>
@@ -336,7 +336,7 @@
       </div>
 
       <!-- Lateral: Resumen y acciones (solo para no-requisitadores) -->
-      {% if current_user.role != 'requisitador' %}
+      {% if has_perm('manage_materials') %}
       <div class="col-md-3">
 
         <!-- Acciones -->
@@ -367,24 +367,15 @@
             <h6 class="mb-0 small"><i class="fas fa-chart-pie me-2"></i>Resumen</h6>
           </div>
           <div class="card-body p-2">
-            {% set low_stock_count = 0 %}
-            {% set high_stock_count = 0 %}
-            {% set recycle_count = 0 %}
-            {% set reuse_count = 0 %}
-            {% set recycled_count = 0 %}
-            {% set consumible_count = 0 %}
-            {% set roll_count = 0 %}
-            {% set total_value = 0 %}
+            {% set n = namespace(low_stock_count=0, high_stock_count=0, recycle_count=0, reuse_count=0, recycled_count=0, consumible_count=0, roll_count=0) %}
             {% for m in materials.items %}
-            {% if m.min_stock > 0 and m.current_stock <= m.min_stock %}{% set low_stock_count=low_stock_count + 1 %}{%
-              endif %} {% if m.max_stock> 0 and m.current_stock >= m.max_stock %}{% set high_stock_count =
-              high_stock_count + 1 %}{% endif %}
-              {% if m.can_recycle %}{% set recycle_count = recycle_count + 1 %}{% endif %}
-              {% if m.can_reuse %}{% set reuse_count = reuse_count + 1 %}{% endif %}
-              {% if m.is_recycled %}{% set recycled_count = recycled_count + 1 %}{% endif %}
-              {% if m.is_consumible %}{% set consumible_count = consumible_count + 1 %}{% endif %}
-              {% if m.is_fabric_roll %}{% set roll_count = roll_count + 1 %}{% endif %}
-              {% set total_value = total_value + (m.current_stock * (m.unit_cost or 0)) %}
+            {% if m.min_stock > 0 and m.current_stock <= m.min_stock %}{% set n.low_stock_count = n.low_stock_count + 1 %}{%
+              endif %} {% if m.max_stock> 0 and m.current_stock >= m.max_stock %}{% set n.high_stock_count = n.high_stock_count + 1 %}{% endif %}
+              {% if m.can_recycle %}{% set n.recycle_count = n.recycle_count + 1 %}{% endif %}
+              {% if m.can_reuse %}{% set n.reuse_count = n.reuse_count + 1 %}{% endif %}
+              {% if m.is_recycled %}{% set n.recycled_count = n.recycled_count + 1 %}{% endif %}
+              {% if m.is_consumible %}{% set n.consumible_count = n.consumible_count + 1 %}{% endif %}
+              {% if m.is_fabric_roll %}{% set n.roll_count = n.roll_count + 1 %}{% endif %}
               {% endfor %}
 
               <div class="row text-center small mb-2">
@@ -396,7 +387,7 @@
                 </div>
                 <div class="col-6">
                   <div class="ps-2">
-                    <h5 class="text-danger mb-0">{{ low_stock_count }}</h5>
+                    <h5 class="text-danger mb-0">{{ n.low_stock_count }}</h5>
                     <small class="text-muted">Stock Bajo</small>
                   </div>
                 </div>
@@ -407,35 +398,35 @@
               <div class="small">
                 <div class="d-flex justify-content-between mb-1">
                   <span><i class="fas fa-arrow-up text-warning me-1"></i>Stock Alto:</span>
-                  <strong class="text-warning">{{ high_stock_count }}</strong>
+                  <strong class="text-warning">{{ n.high_stock_count }}</strong>
                 </div>
                 <div class="d-flex justify-content-between mb-1">
                   <span><i class="fas fa-recycle text-success me-1"></i>Reciclables:</span>
-                  <strong class="text-success">{{ recycle_count }}</strong>
+                  <strong class="text-success">{{ n.recycle_count }}</strong>
                 </div>
                 <div class="d-flex justify-content-between mb-1">
                   <span><i class="fas fa-leaf text-success me-1"></i>Reciclados:</span>
-                  <strong class="text-success">{{ recycled_count }}</strong>
+                  <strong class="text-success">{{ n.recycled_count }}</strong>
                 </div>
                 <div class="d-flex justify-content-between mb-1">
                   <span><i class="fas fa-redo text-primary me-1"></i>Reutilizables:</span>
-                  <strong class="text-primary">{{ reuse_count }}</strong>
+                  <strong class="text-primary">{{ n.reuse_count }}</strong>
                 </div>
                 <div class="d-flex justify-content-between mb-1">
                   <span><i class="fas fa-battery-half text-warning me-1"></i>Consumibles:</span>
-                  <strong class="text-warning">{{ consumible_count }}</strong>
+                  <strong class="text-warning">{{ n.consumible_count }}</strong>
                 </div>
                 <div class="d-flex justify-content-between mb-1">
                   <span><i class="fas fa-scroll text-info me-1"></i>Telas:</span>
-                  <strong class="text-info">{{ roll_count }}</strong>
+                  <strong class="text-info">{{ n.roll_count }}</strong>
                 </div>
               </div>
 
-              {% if current_user.role == 'admin' %}
+              {% if has_perm('view_costs') %}
               <hr class="my-2">
               <div class="d-flex justify-content-between small">
-                <span><i class="fas fa-dollar-sign text-success me-1"></i>Valor Total:</span>
-                <strong class="text-success">${{ "%.2f"|format(total_value) }}</strong>
+                <span><i class="fas fa-dollar-sign text-success me-1"></i>Valor de esta página:</span>
+                <strong class="text-success">${{ '{:,.2f}'.format(valores.values()|sum) }}</strong>
               </div>
               {% endif %}
           </div>
@@ -487,7 +478,7 @@
                       href="{{ url_for('edit_material', material_id=material.id) }}">
                       <i class="fas fa-edit"></i>
                     </a>
-                    {% if current_user.role == 'admin' %}
+                    {% if has_perm('warehouse_admin') %}
                     <button type="button" class="btn btn-outline-success btn-sm py-0 px-1 js-adjust-stock"
                       title="Ajustar stock" data-id="{{ material.id }}" data-name="{{ material.name }}"
                       data-code="{{ material.code }}" data-stock="{{ material.current_stock or 0 }}"
@@ -537,7 +528,7 @@
   </div>
 </div>
 
-{% if current_user.role == 'admin' %}
+{% if has_perm('warehouse_admin') %}
 <!-- Modal: Ajustar Stock (solo admin) -->
 <div class="modal fade" id="adjustStockModal" tabindex="-1" aria-hidden="true">
   <div class="modal-dialog">
@@ -565,6 +556,14 @@
             <div class="col-12">
               <div class="alert alert-secondary py-2 px-3 mb-0 small" id="adjustDiffBox">
                 Diferencia: <strong>—</strong>
+              </div>
+            </div>
+            <div class="col-12 d-none" id="adjustCostBox">
+              <label class="form-label">Costo unitario de lo que entra, sin IVA</label>
+              <div class="input-group">
+                <span class="input-group-text">$</span>
+                <input type="number" step="any" min="0" class="form-control" id="adjustUnitCost"
+                  placeholder="Vacío = costo de referencia del material">
               </div>
             </div>
             <div class="col-12">
@@ -598,7 +597,7 @@
 
 {% block scripts %}
 <script>
-  const CURRENT_USER_ROLE = '{{ current_user.role }}';
+  const PUEDE_EDITAR = {{ has_perm('manage_materials')|tojson }}, PUEDE_AJUSTAR = {{ has_perm('warehouse_admin')|tojson }};
   // ----- Navegación entre tabs -----
   function switchToConsumibles() {
     const params = new URLSearchParams(window.location.search);
@@ -758,14 +757,14 @@
         <!-- Botones de acción -->
         <div class="col-12">
           <div class="d-flex flex-wrap gap-2">
-            ${CURRENT_USER_ROLE !== 'requisitador' ? `
+            ${PUEDE_EDITAR ? `
             <button class="btn btn-warning btn-sm" onclick="window.location.href='/materials/${m.id}/edit'" data-bs-dismiss="modal">
               <i class="fas fa-edit me-1"></i>Editar Material
             </button>
             <button class="btn btn-success btn-sm" onclick="window.location.href='/materials/${m.id}/add-stock'" data-bs-dismiss="modal">
               <i class="fas fa-plus me-1"></i>Agregar Stock
             </button>` : ''}
-            ${CURRENT_USER_ROLE === 'admin' ? `
+            ${PUEDE_AJUSTAR ? `
             <button class="btn btn-outline-success btn-sm js-adjust-stock" data-bs-dismiss="modal"
               data-id="${m.id}" data-name="${escapeAttr(m.name)}" data-code="${escapeAttr(m.code)}"
               data-stock="${m.current_stock}" data-unit="${escapeAttr(m.unit)}">
@@ -829,6 +828,8 @@
     if (!box || !input) return;
 
     const raw = input.value.trim();
+    // Solo lo que entra lleva costo: lo que sale toma el de las capas más antiguas.
+    document.getElementById('adjustCostBox').classList.toggle('d-none', !(parseFloat(raw) > adjustState.current));
     if (raw === '' || isNaN(parseFloat(raw))) {
       box.className = 'alert alert-secondary py-2 px-3 mb-0 small';
       box.innerHTML = 'Diferencia: <strong>—</strong>';
@@ -860,6 +861,7 @@
     document.getElementById('adjustMaterialCode').textContent = btn.dataset.code || '';
     document.getElementById('adjustCurrentStock').value = `${fmtQty(adjustState.current)} ${adjustState.unit}`;
     document.getElementById('adjustReason').value = '';
+    document.getElementById('adjustUnitCost').value = '';
 
     const newInput = document.getElementById('adjustNewStock');
     newInput.value = fmtQty(adjustState.current);
@@ -908,7 +910,7 @@
         const res = await fetch(`/api/materials/${adjustState.id}/adjust-stock`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ new_stock: parseFloat(newStock), reason })
+          body: JSON.stringify({ new_stock: parseFloat(newStock), reason, unit_cost: document.getElementById('adjustUnitCost').value })
         });
         const data = await res.json();
 

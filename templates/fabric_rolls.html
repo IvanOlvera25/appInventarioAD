@@ -10,7 +10,7 @@
         <div class="card">
             <div class="card-header d-flex justify-content-between align-items-center">
                 <h5 class="mb-0"><i class="fas fa-scroll me-2"></i>Rollos de Tela en Inventario</h5>
-                {% if current_user.role != 'requisitador' %}
+                {% if has_perm('register_movements') %}
                 <button class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#addRollModal">
                     <i class="fas fa-plus me-1"></i>Agregar Rollo
                 </button>
@@ -47,7 +47,7 @@
                             </label>
                         </div>
                     </div>
-                    {% if current_user.role != 'requisitador' %}
+                    {% if has_perm('register_movements') %}
                     <div class="col-md-3" style="display: none;">
                         <button type="button" class="btn btn-outline-success w-100" onclick="exportRolls()"
                             data-bs-toggle="tooltip" title="Exportar a Excel">
@@ -69,7 +69,7 @@
                                 <th>Longitud</th>
                                 <th>% Disponible</th>
                                 <th>Ubicación</th>
-                                {% if current_user.role == 'admin' %}
+                                {% if has_perm('view_costs') %}
                                 <th>Valor</th>
                                 {% endif %}
                                 <th>Acciones</th>
@@ -134,12 +134,13 @@
                                     <br><small class="text-muted" title="{{ roll.provisioned_by_client }}"><i class="fas fa-user-tag text-info me-1"></i>Material P. x Cliente</small>
                                     {% endif %}
                                 </td>
-                                {% if current_user.role == 'admin' %}
+                                {% if has_perm('view_costs') %}
                                 <td>
-                                    {% if roll.material.unit_cost %}
-                                    {% set total_value = roll.remaining_length * roll.material.unit_cost %}
+                                    {% set costo_m = costos_por_metro.get(roll.material_id) %}
+                                    {% if costo_m %}
+                                    {% set total_value = roll.remaining_length * costo_m %}
                                     <strong>${{ "%.2f"|format(total_value) }}</strong>
-                                    <br><small class="text-muted">${{ "%.2f"|format(roll.material.unit_cost)
+                                    <br><small class="text-muted">${{ "%.2f"|format(costo_m)
                                         }}/m</small>
                                     {% else %}
                                     <span class="text-muted">No def.</span>
@@ -148,7 +149,7 @@
                                 {% endif %}
                                 <td>
                                     <div class="btn-group btn-group-sm">
-                                        {% if current_user.role != 'requisitador' and roll.remaining_length and roll.remaining_length > 0.001 %}
+                                        {% if has_perm('register_movements') and roll.remaining_length and roll.remaining_length > 0.001 %}
                                         <button class="btn btn-outline-primary" title="Cortar tela"
                                             data-roll-id="{{ roll.id }}"
                                             data-material-id="{{ roll.material_id }}"
@@ -161,7 +162,7 @@
                                             data-bs-toggle="tooltip" onclick="viewHistory({{ roll.id }})">
                                             <i class="fas fa-history"></i>
                                         </button>
-                                        {% if current_user.role != 'requisitador' %}
+                                        {% if has_perm('register_movements') %}
                                         <button class="btn btn-outline-warning" title="Editar"
                                             onclick="editRoll(this)" data-roll-id="{{ roll.id }}"
                                             data-roll-number="{{ roll.roll_number }}"
@@ -169,7 +170,7 @@
                                             <i class="fas fa-edit"></i>
                                         </button>
                                         {% endif %}
-                                        {% if current_user.role == 'admin' %}
+                                        {% if has_perm('warehouse_admin') %}
                                         <button class="btn btn-outline-danger" title="Eliminar rollo"
                                             onclick="deleteRoll({{ roll.id }}, '{{ roll.roll_number }}', {{ roll.remaining_length }})">
                                             <i class="fas fa-trash"></i>
@@ -192,7 +193,7 @@
                         <i class="fas fa-times me-1"></i>Limpiar Filtros
                     </button>
                     {% else %}
-                    {% if current_user.role != 'requisitador' %}
+                    {% if has_perm('register_movements') %}
                     <p>Comienza agregando tu primer rollo de tela</p>
                     <button class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#addRollModal">
                         <i class="fas fa-plus me-1"></i>Agregar Primer Rollo
@@ -277,15 +278,13 @@
 
                 <hr>
 
-                {% if current_user.role == 'admin' %}
-                <!-- Valor total (solo admin) -->
+                {% if has_perm('view_costs') %}
+                <!-- Valor total -->
                 <div class="d-flex justify-content-between">
                     <span><i class="fas fa-dollar-sign me-1 text-success"></i>Valor Total:</span>
                     {% set total_value = namespace(value=0) %}
                     {% for roll in rolls %}
-                    {% if roll.material.unit_cost %}
-                    {% set total_value.value = total_value.value + (roll.remaining_length * roll.material.unit_cost) %}
-                    {% endif %}
+                    {% set total_value.value = total_value.value + (roll.remaining_length or 0) * costos_por_metro.get(roll.material_id, 0) %}
                     {% endfor %}
                     <strong class="text-success">${{ "%.2f"|format(total_value.value) }}</strong>
                 </div>
@@ -334,7 +333,7 @@
         </div>
 
         <!-- Acciones rápidas -->
-        {% if current_user.role != 'requisitador' %}
+        {% if has_perm('register_movements') %}
         <div class="card">
             <div class="card-header">
                 <h6 class="mb-0"><i class="fas fa-bolt me-2"></i>Acciones Rápidas</h6>
@@ -440,7 +439,7 @@
                             <option value="muestra">Muestra</option>
                             <option value="desperdicio">Desperdicio</option>
                             <option value="defecto">Material Defectuoso</option>
-                            {% if current_user.role == 'admin' %}
+                            {% if has_perm('warehouse_admin') %}
                             <option value="ajuste">Ajuste de Inventario</option>
                             {% endif %}
                         </select>

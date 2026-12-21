@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% import "partials/adquisiciones.html" as aq %}
+{% block title %}Solicitudes de Compra - AD SOLUTIONS{% endblock %}
+{% block page_title %}Solicitudes de Compra{% endblock %}
+
+{% block content %}
+<div class="aq" id="solicitudes">
+    <div class="aq-kpis" data-kpis></div>
+    <div class="aq-botones">
+        <button type="button" class="btn btn-exportar" data-exportar><i class="fas fa-file-excel me-1"></i>Exportar</button>
+        {% if has_perm('purchase_requests_create') %}
+        <button type="button" class="btn btn-primary" id="nuevaDirecta"><i class="fas fa-plus me-1"></i>Solicitud directa</button>
+        {% endif %}
+        {% if has_perm('orders_manage') %}
+        <button type="button" class="btn btn-success" id="aOrden" disabled><i class="fas fa-cart-plus me-1"></i>Agregar a nueva Orden de Compra<span id="aOrdenN"></span></button>
+        {% endif %}
+    </div>
+    <div class="aq-panel">
+        {{ aq.pestanas([('activa', 'Activas'), ('cancelada', 'Canceladas'), ('entregada', 'Entregadas')]) }}
+        <div class="aq-filtros">
+            {{ aq.buscar('Buscar folio, material, FP, cliente, proyecto o requisición') }}
+            {{ aq.filtro('tipo', 'Tipo', [('', 'Todos los tipos')] + tipos.items()|list) }}
+            {{ aq.filtro('origen', 'Origen', [('', 'Origen: todos'), ('requisicion', 'De requisición'), ('directa', 'Solicitud directa')]) }}
+            {{ aq.filtro('estado', 'Estado de la orden', [('', 'Estado de orden: todos'), ('pendiente', 'Sin orden'), ('en_orden', 'En orden'), ('parcial', 'Entrega parcial')]) }}
+            {{ aq.filtro('orden', 'Ordenar', [('asc', 'Fecha requerida ↑'), ('desc', 'Fecha requerida ↓')]) }}
+        </div>
+        <div data-lista></div>
+        <div data-paginas></div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    window.PAGINA = {
+        ordenes: {{ has_perm('orders_manage')|tojson }},
+        motivos: [{% for m in motivos %}{ id: {{ m.id }}, name: {{ m.name|tojson }} },{% endfor %}]
+    };
+</script>
+{% if has_perm('orders_manage') %}<script src="{{ estatico('js/presentacion-form.js') }}"></script><script src="{{ estatico('js/orden-form.js') }}"></script>{% endif %}
+<script src="{{ estatico('js/solicitudes.js') }}"></script>
+{% endblock %}

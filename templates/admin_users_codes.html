@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 
 {% block content %}
+{% set CLASE_ROL = {'admin': 'adm', 'almacenista': 'alm', 'almacenista_admin': 'alm', 'jefe_area': 'jef', 'auditor': 'aud', 'ejecutivo_compras': 'com'} %}
 
 <style>
   .page-title { color:#0f172a; }
@@ -11,6 +12,8 @@
   .badge-role.alm { background: rgba(78,140,255,.12); color:#4e8cff; }
   .badge-role.adm { background: rgba(255,107,107,.12); color:#ff6b6b; }
   .badge-role.jef { background: rgba(240,165,0,.14); color:#f0a500; }
+  .badge-role.aud { background: rgba(124,58,237,.12); color:#7c3aed; }
+  .badge-role.com { background: rgba(5,150,105,.12); color:#059669; }
   .small-muted { color:#64748b; }
   .sticky-actions { position: sticky; right: 0; background: #fff; }
 </style>
@@ -55,7 +58,7 @@
                   <td>{{ u.username }}</td>
                   <td>{{ u.email }}</td>
                   <td>
-                    <span class="badge badge-role {{ 'adm' if u.role=='admin' else ('alm' if u.role=='almacenista' else ('jef' if u.role=='jefe_area' else 'req')) }}">
+                    <span class="badge badge-role {{ CLASE_ROL.get(u.role, 'req') }}">
                       {{ u.role_label }}
                     </span>
                     {% if u.role == 'jefe_area' %}
@@ -90,10 +93,9 @@
                         Rol
                       </button>
                       <ul class="dropdown-menu dropdown-menu-end">
-                        <li><a class="dropdown-item" href="#" onclick="setRole({{u.id}}, 'requisitador')">Requisitador</a></li>
-                        <li><a class="dropdown-item" href="#" onclick="setRole({{u.id}}, 'almacenista')">Almacenista</a></li>
-                        <li><a class="dropdown-item" href="#" onclick="setRole({{u.id}}, 'jefe_area')">Jefe de Área</a></li>
-                        <li><a class="dropdown-item" href="#" onclick="setRole({{u.id}}, 'admin')">Admin</a></li>
+                        {% for rol, etiqueta in ROLE_LABELS.items() %}
+                        <li><a class="dropdown-item {{ 'active' if rol == u.role }}" href="#" onclick="setRole({{ u.id }}, '{{ rol }}')">{{ etiqueta }}</a></li>
+                        {% endfor %}
                       </ul>
                       <button class="btn btn-sm btn-outline-info" title="Líder" onclick="toggleLeader({{u.id}})">
                         <i class="fas fa-user-tie"></i>
@@ -128,7 +130,7 @@
               <div class="p-3 border rounded-3 h-100">
                 <div class="d-flex align-items-center justify-content-between mb-2">
                   <strong>{{ code }}</strong>
-                  <span class="badge badge-role {{ 'adm' if role=='admin' else ('alm' if role=='almacenista' else ('jef' if role=='jefe_area' else 'req')) }}">{{ role }}</span>
+                  <span class="badge badge-role {{ CLASE_ROL.get(role, 'req') }}">{{ ROLE_LABELS.get(role, role) }}</span>
                 </div>
                 <div class="small-muted">Código fijo (permanente)</div>
               </div>
@@ -156,7 +158,7 @@
                 <tr>
                   <td>{{ c.id }}</td>
                   <td><code>{{ c.code }}</code></td>
-                  <td>{{ c.role }}</td>
+                  <td>{{ ROLE_LABELS.get(c.role, c.role) }}</td>
                   <td>
                     {% if c.is_active %}<span class="badge bg-success">Sí</span>
                     {% else %}<span class="badge bg-secondary">No</span>{% endif %}

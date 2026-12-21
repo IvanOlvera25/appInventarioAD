@@ -1,5 +1,6 @@
 <!-- templates/edit_request.html -->
 {% extends "base.html" %}
+{% import "partials/adquisiciones.html" as aq %}
 
 {% block page_title %}Editar Requisición: {{ requisition.request_number }}{% endblock %}
 
@@ -65,9 +66,8 @@
                         {% endif %}
                     </p>
                     <p class="mb-3 small">
-                        Favor de notificar a todo el personal de almacén y, en caso de haber solicitado una compra,
-                        notificar al personal de compras. Al concluir, haga clic en el siguiente botón para confirmar la
-                        cancelación.
+                        Al autorizarla, las solicitudes de compra que sigan abiertas se cancelan y a Compras le llega un
+                        aviso si algún material ya está en una orden. Favor de notificar al personal de almacén.
                     </p>
                     {% if perms.authorize_cancellation %}
                     <button class="btn btn-danger" onclick="confirmCancellation()">
@@ -146,7 +146,7 @@
                                          style="z-index:1056; max-height:240px; overflow-y:auto; display:none;"></div>
                                 </div>
                                 <div class="form-text" id="coreProjectCurrent">
-                                    Actual: <strong>{{ requisition.project.fp_code }}</strong> ·
+                                    Actual: {{ aq.fp(requisition.project.fp_code) }} ·
                                     {{ requisition.project.name }}{% if requisition.project.client %} ·
                                     {{ requisition.project.client }}{% endif %}
                                 </div>
@@ -185,7 +185,7 @@
                         <div class="col-md-3">
                             <strong>Proyecto:</strong><br>
                             {{ requisition.project.name }}<br>
-                            <small class="text-muted">{{ requisition.project.fp_code }}</small>
+                            {{ aq.fp(requisition.project.fp_code) }}
                         </div>
                         <div class="col-md-2">
                             <strong>Cliente:</strong><br>
@@ -389,6 +389,14 @@
                                                 </button>
                                                 {% endif %}
 
+                                                {% if perms.review_stock and item_status == 'abastecido' and (item.quantity_delivered or 0) < item.quantity_requested %}
+                                                <button class="btn btn-outline-warning"
+                                                    onclick="openAnalyzeModal({{ item.id }})"
+                                                    title="Revertir a Pendiente de compra">
+                                                    <i class="fas fa-undo"></i>
+                                                </button>
+                                                {% endif %}
+
                                                 {% if perms.supply and item_status == 'pendiente_compra' %}
                                                 <button class="btn btn-outline-success"
                                                     onclick="markSupplied({{ item.id }}, {{ item.quantity_requested }}, {{ item.quantity_supplied or 0 }})"
@@ -522,11 +530,15 @@
     <div class="modal-dialog">
         <div class="modal-content">
             <div class="modal-header">
-                <h5 class="modal-title"><i class="fas fa-search me-2"></i>Analizar contra Stock</h5>
+                <h5 class="modal-title"><i class="fas fa-search me-2"></i><span id="analyzeTitle">Analizar contra Stock</span></h5>
                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
             </div>
             <div class="modal-body">
                 <input type="hidden" id="analyzeItemId">
+                <div class="alert alert-warning small" id="analyzeRevertNotice" style="display:none;">
+                    Este material ya estaba abastecido. Indica cuánto hay que comprar para reponerlo: regresará a
+                    <strong>Pendiente de compra</strong> y se generará la solicitud para Compras.
+                </div>
                 <div class="row text-center mb-3">
                     <div class="col-4">
                         <div class="border rounded p-2">
@@ -548,11 +560,20 @@
                     </div>
                 </div>
                 <div class="mb-3">
-                    <label class="form-label">Cantidad a Comprar</label>
-                    <input type="number" class="form-control" id="analyzePurchase" step="0.01" min="0" value="0"
+                    <label class="form-label" for="analyzePurchase">Cantidad a comprar</label>
+                    <input type="number" class="form-control" id="analyzePurchase" step="any" min="0" value="0"
                         oninput="updateSupplyCalculation()">
-                    <div class="form-text">Si hay stock suficiente, deje en 0. Si requiere compra, ingrese la cantidad.
-                    </div>
+                    <div class="form-text" id="analyzeHelp"></div>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label" for="analyzeDeadline">Fecha límite de entrega</label>
+                    <input type="date" class="form-control" id="analyzeDeadline">
+                    <div class="form-text">Opcional. Si la dejas vacía se usa la fecha de adquisición de la requisición.</div>
+                </div>
+                <div class="mb-3" id="analyzeReasonBlock" style="display:none;">
+                    <label class="form-label" for="analyzeReason">Motivo (opcional)</label>
+                    <input type="text" class="form-control" id="analyzeReason" maxlength="200"
+                        placeholder="Ej.: se usó en otra producción">
                 </div>
             </div>
             <div class="modal-footer">
@@ -633,7 +654,7 @@
                 <div class="alert alert-warning small" id="swapResetNotice" style="display:none;">
                     <i class="fas fa-undo me-1"></i>
                     Este material ya se revisó contra stock. Al cambiarlo regresará a <strong>pendiente</strong>,
-                    lo abastecido volverá a 0 y, si se pidió una compra, esa solicitud se borrará.
+                    lo abastecido volverá a 0 y, si se pidió una compra que sigue abierta, esa solicitud se cancelará.
                 </div>
 
                 <div class="mb-3">
@@ -798,7 +819,19 @@
                 analyzeData = data.item;
                 document.getElementById('analyzeStock').textContent = data.item.current_stock;
                 document.getElementById('analyzeRequested').textContent = data.item.quantity_requested;
-                document.getElementById('analyzePurchase').value = 0;
+                const revertir = data.item.item_status === 'abastecido';
+                const ver = (id, si) => { document.getElementById(id).style.display = si ? '' : 'none'; };
+                document.getElementById('analyzeTitle').textContent =
+                    revertir ? 'Revertir a Pendiente de compra' : 'Analizar contra Stock';
+                document.getElementById('analyzeHelp').textContent = revertir
+                    ? 'Puede ser todo lo solicitado o solo una parte.'
+                    : 'Si hay stock suficiente, deje en 0. Si requiere compra, ingrese la cantidad.';
+                ver('analyzeRevertNotice', revertir);
+                ver('analyzeReasonBlock', revertir);
+                document.getElementById('analyzeReason').value = '';
+                document.getElementById('analyzeDeadline').value = '';
+                document.getElementById('analyzePurchase').value =
+                    revertir ? data.item.quantity_requested - (data.item.quantity_delivered || 0) : 0;
                 updateSupplyCalculation();
             }
         } catch (err) {
@@ -821,7 +854,11 @@
             const res = await fetch(`/api/request-item/${itemId}/analyze-stock`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body: `quantity_to_purchase=${purchase}`
+                body: new URLSearchParams({
+                    quantity_to_purchase: purchase,
+                    purchase_deadline: document.getElementById('analyzeDeadline').value,
+                    reason: document.getElementById('analyzeReason').value
+                })
             });
             const data = await res.json();
             alert(data.message);

@@ -1,5 +1,6 @@
 <!-- templates/fabric_roll_history.html -->
 {% extends "base.html" %}
+{% import "partials/adquisiciones.html" as aq %}
 
 {% block page_title %}Historial de Rollo{% endblock %}
 
@@ -118,7 +119,7 @@
                         <td>
                             {% if m.fp_code %}
                             {%- set proj = projects_dict.get(m.fp_code, {}) -%}
-                            <span class="badge bg-primary">{{ m.fp_code }}</span>
+                            {{ aq.fp(m.fp_code) }}
                             {% if proj.get('nombre') %}<br><small class="text-muted">{{ proj.get('nombre') }}</small>{% endif %}
                             {% else %}<span class="text-muted">N/A</span>{% endif %}
                         </td>

@@ -8,4 +8,5 @@ PyMySQL==1.1.2
 SQLAlchemy==2.0.48
 Werkzeug==3.1.6
 brotli==1.2.0
+openpyxl==3.1.5
 pandas>=1.5.0,<3.0.0

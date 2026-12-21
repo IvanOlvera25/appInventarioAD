@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% import "partials/adquisiciones.html" as aq %}
+{% block title %}Órdenes de Compra - AD SOLUTIONS{% endblock %}
+{% block page_title %}Órdenes de Compra{% endblock %}
+
+{% block content %}
+<div class="aq" id="ordenes">
+    <div class="aq-kpis" data-kpis></div>
+    <div class="aq-botones">
+        <button type="button" class="btn btn-exportar" data-exportar><i class="fas fa-file-excel me-1"></i>Exportar</button>
+        <button type="button" class="btn btn-primary" id="nuevaOrden"><i class="fas fa-plus me-1"></i>Nueva orden de compra</button>
+    </div>
+    <div class="aq-panel">
+        {{ aq.pestanas([('todas', 'Todas'), ('cotizacion', 'Cotizaciones'), ('pendiente', 'Pendientes'), ('en_ruta', 'En ruta'), ('parcial', 'Parciales'), ('entregada', 'Entregadas'), ('cancelada', 'Canceladas')]) }}
+        <div class="aq-filtros">
+            {{ aq.buscar('Buscar folio, proveedor, FP, cliente, proyecto o quien la hizo') }}
+            <select class="form-select" data-filtro="proveedor" aria-label="Proveedor">
+                <option value="">Todos los proveedores</option>
+                {% for p in proveedores %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}
+            </select>
+            {{ aq.filtro('pago', 'Pago', [('', 'Pago: todos')] + pagos.items()|list + [('vencido', 'Vencido')]) }}
+            <label class="d-flex align-items-center gap-2 chico text-nowrap">Límite de pago <input type="date" class="form-control" data-filtro="desde" aria-label="Límite de pago desde"></label>
+            <label class="d-flex align-items-center gap-2 chico">a <input type="date" class="form-control" data-filtro="hasta" aria-label="Límite de pago hasta"></label>
+        </div>
+        <div data-lista></div>
+        <div data-paginas></div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    window.PAGINA = {
+        motivos: [{% for m in motivos %}{ id: {{ m.id }}, name: {{ m.name|tojson }} },{% endfor %}],
+        estados: {{ estados|tojson }}, pagos: {{ pagos|tojson }}
+    };
+</script>
+<script src="{{ estatico('js/presentacion-form.js') }}"></script>
+<script src="{{ estatico('js/orden-form.js') }}"></script>
+<script src="{{ estatico('js/ordenes.js') }}"></script>
+{% endblock %}

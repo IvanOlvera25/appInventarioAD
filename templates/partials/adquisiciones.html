@@ -1,0 +1,19 @@
+{# Piezas que repiten las páginas de adquisiciones. #}
+{% macro pestanas(lista) %}
+<div class="aq-pestanas" role="tablist">
+    {% for clave, texto in lista %}<button type="button" role="tab" data-tab="{{ clave }}">{{ texto }}<span class="n">0</span></button>{% endfor %}
+</div>
+{% endmacro %}
+
+{% macro buscar(texto) %}
+<div class="buscar"><i class="fas fa-search"></i><input type="search" class="form-control" data-filtro="q" placeholder="{{ texto }}" aria-label="{{ texto }}"></div>
+{% endmacro %}
+
+{% macro filtro(clave, etiqueta, opciones) %}
+<select class="form-select" data-filtro="{{ clave }}" aria-label="{{ etiqueta }}">
+    {% for valor, texto in opciones %}<option value="{{ valor }}">{{ texto }}</option>{% endfor %}
+</select>
+{% endmacro %}
+
+{# FP con su nota; los datos se piden al abrirla. #}
+{% macro fp(codigo) %}{% if codigo %}<button type="button" class="fp-chip" data-fp-chip="{{ codigo }}" aria-label="Datos del FP {{ codigo }}">{{ codigo }}<i class="fas fa-circle-info"></i></button>{% endif %}{% endmacro %}

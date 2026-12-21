@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 
 {% block login_content %}
+{% import "partials/perfiles.html" as perfiles %}
 <style>
   .auth-bg {
     min-height: 100vh;
@@ -49,38 +50,7 @@
 
     <!-- Selección de rol -->
     <div class="row g-4 justify-content-center">
-      <!-- Requisitador -->
-      <div class="col-12 col-md-6 col-lg-4">
-        <div class="role-card p-4 h-100" data-role="requisitador" data-prefix="REQ"
-             data-color="#00BFA6" data-title="Requisitador" onclick="openLoginModal(this)">
-          <div class="role-icon req shadow-sm"><i class="fas fa-clipboard-list fa-2x"></i></div>
-          <h4 class="text-white mb-1">Requisitador</h4>
-          <div class="role-badge req mb-3" style="background: rgba(0,191,166,.12); color: #00BFA6;">Operación diaria</div>
-          <p class="small-muted mb-0">Solicita materiales, consulta inventario <em>sin costos</em> y da seguimiento a tus requisiciones.</p>
-        </div>
-      </div>
-
-      <!-- Almacenista -->
-      <div class="col-12 col-md-6 col-lg-4">
-        <div class="role-card p-4 h-100" data-role="almacenista" data-prefix="ALM"
-             data-color="#4e8cff" data-title="Almacenista" onclick="openLoginModal(this)">
-          <div class="role-icon alm shadow-sm"><i class="fas fa-boxes-stacked fa-2x"></i></div>
-          <h4 class="text-white mb-1">Almacenista</h4>
-          <div class="role-badge alm mb-3" style="background: rgba(78,140,255,.12); color: #4e8cff;">Control de almacén</div>
-          <p class="small-muted mb-0">Registra entradas y salidas, visualiza movimientos y gráficas de uso (sin costos).</p>
-        </div>
-      </div>
-
-      <!-- Administrador -->
-      <div class="col-12 col-md-6 col-lg-4">
-        <div class="role-card p-4 h-100" data-role="admin" data-prefix="ADM"
-             data-color="#ff6b6b" data-title="Administrador" onclick="openLoginModal(this)">
-          <div class="role-icon adm shadow-sm"><i class="fas fa-shield-halved fa-2x"></i></div>
-          <h4 class="text-white mb-1">Administrador</h4>
-          <div class="role-badge adm mb-3" style="background: rgba(255,107,107,.12); color: #ff6b6b;">Acceso total</div>
-          <p class="small-muted mb-0">Gestiona materiales, costos y modifica registros con permisos avanzados.</p>
-        </div>
-      </div>
+      {{ perfiles.tarjetas(ROLE_LABELS, 'openLoginModal') }}
     </div>
 
     <!-- CTA a registro -->

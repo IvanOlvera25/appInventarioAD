@@ -1,0 +1,17 @@
+{
+  "name": "AD Solutions Inventario",
+  "short_name": "Inventario",
+  "description": "Almacén, requisiciones y adquisición de recursos por proyecto.",
+  "lang": "es-MX",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f1f5f9",
+  "theme_color": "#2c3e50",
+  "icons": [
+    { "src": "/static/icons/icono-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/static/icons/icono-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/static/icons/icono-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

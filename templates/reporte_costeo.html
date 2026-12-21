@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% import "partials/adquisiciones.html" as aq %}
+{% block title %}Costeo de inventario - AD SOLUTIONS{% endblock %}
+{% block page_title %}Costeo de inventario{% endblock %}
+
+{% block content %}
+<div class="aq" id="costeo">
+    <div class="aq-kpis">
+        <div class="aq-kpi t-verde"><span class="redondo"><i class="fas fa-dollar-sign"></i></span><div><div class="numero">${{ '{:,.2f}'.format(total) }}</div><div class="etiqueta">Valor del inventario por capas</div></div></div>
+        <div class="aq-kpi t-azul"><span class="redondo"><i class="fas fa-boxes"></i></span><div><div class="numero">{{ inventario|length }}</div><div class="etiqueta">Materiales con existencia valuada</div></div></div>
+        <div class="aq-kpi t-violeta"><span class="redondo"><i class="fas fa-diagram-project"></i></span><div><div class="numero">{{ por_fp|length }}</div><div class="etiqueta">FP con material entregado</div></div></div>
+        <div class="aq-kpi {{ 't-rojo' if descuadres else 't-verde' }}"><span class="redondo"><i class="fas fa-scale-balanced"></i></span><div><div class="numero">{{ descuadres|length }}</div><div class="etiqueta">Materiales por conciliar</div></div></div>
+    </div>
+    <div class="aq-botones">
+        <a class="btn btn-exportar me-auto" href="{{ url_for('reports') }}"><i class="fas fa-arrow-left me-1"></i>Reportes</a>
+        {% if has_perm('warehouse_admin') %}<button type="button" class="btn btn-exportar" id="conciliar"><i class="fas fa-scale-balanced me-1"></i>Conciliar existencias</button>{% endif %}
+        <a class="btn btn-exportar" href="{{ url_for('costeo.reporte', fp=fp or none, exportar=1) }}"><i class="fas fa-file-excel me-1"></i>Exportar</a>
+    </div>
+    <div class="aq-panel">
+        <div class="aq-pestanas" id="hojas"><button type="button" class="{{ '' if fp else 'activa' }}" data-hoja="materiales">Valor por material</button><button type="button" class="{{ 'activa' if fp }}" data-hoja="fps">Costo por FP</button></div>
+        <div class="aq-filtros"><div class="buscar"><i class="fas fa-search"></i><input type="search" class="form-control" id="filtro" placeholder="Filtrar por código, material, FP, cliente o proyecto" aria-label="Filtrar"></div></div>
+
+        <div data-panel="materiales" {% if fp %}hidden{% endif %}>
+            <div class="table-responsive"><table class="aq-tabla tarjetas"><thead><tr><th>Material</th><th>Área</th><th class="num">Existencia</th><th class="num">Costo promedio de capas</th><th class="num">Valor</th><th class="acciones">Capas</th></tr></thead><tbody>
+                {% for f in inventario %}{% set m = f.material %}
+                <tr data-texto="{{ (m.code ~ ' ' ~ m.name ~ ' ' ~ (m.category or ''))|lower }}">
+                    <td class="principal" data-t="Material"><strong>{{ m.code }}</strong> {{ m.name }}</td><td data-t="Área">{{ m.category or '—' }}</td>
+                    <td class="num" data-t="Existencia">{{ '{:,.2f}'.format(m.current_stock or 0) }} {{ m.unit }}</td>
+                    <td class="num" data-t="Costo promedio">{% if m.current_stock and m.current_stock > 0 %}${{ '{:,.2f}'.format(f.valor / m.current_stock) }}{% else %}—{% endif %}</td>
+                    <td class="num fw-bold" data-t="Valor">${{ '{:,.2f}'.format(f.valor) }}</td>
+                    <td class="acciones"><button type="button" class="aq-icono" data-capas="{{ m.id }}" title="Ver capas" aria-label="Ver capas de {{ m.name }}"><i class="fas fa-layer-group"></i></button></td>
+                </tr>{% else %}<tr><td colspan="6" class="ancha text-center">Sin existencias valuadas.</td></tr>{% endfor %}
+            </tbody></table></div>
+        </div>
+
+        <div data-panel="fps" {% if not fp %}hidden{% endif %}>
+            {% if fp %}
+            <div class="d-flex flex-wrap align-items-center gap-3 p-3 border-bottom"><span class="fs-6">{{ aq.fp(fp) }}</span><span>{{ proyectos[fp].name if fp in proyectos else '' }}</span>
+                <strong class="ms-auto">${{ '{:,.2f}'.format(por_fp[0][1] if por_fp else 0) }}</strong><a href="{{ url_for('costeo.reporte') }}#fps">Ver todas las FP</a></div>
+            <div class="table-responsive"><table class="aq-tabla tarjetas"><thead><tr><th>Material</th><th>Área</th><th class="num">Salidas</th><th class="num">Devoluciones</th><th class="num">Usado</th><th class="num">Costo</th></tr></thead><tbody>
+                {% for d in detalle %}<tr data-texto="{{ (d.code ~ ' ' ~ d.name)|lower }}"><td class="principal" data-t="Material"><strong>{{ d.code }}</strong> {{ d.name }}</td><td data-t="Área">{{ d.category or '—' }}</td>
+                    <td class="num" data-t="Salidas">{{ '{:,.2f}'.format(d.salidas or 0) }} {{ d.unit }}</td><td class="num" data-t="Devoluciones">{{ '{:,.2f}'.format(d.devoluciones or 0) }} {{ d.unit }}</td>
+                    <td class="num" data-t="Usado">{{ '{:,.2f}'.format((d.salidas or 0)|float - (d.devoluciones or 0)|float) }} {{ d.unit }}</td><td class="num fw-bold" data-t="Costo">${{ '{:,.2f}'.format(d.costo or 0) }}</td></tr>
+                {% else %}<tr><td colspan="6" class="ancha text-center">Esta FP no tiene material entregado.</td></tr>{% endfor %}
+            </tbody></table></div>
+            {% else %}
+            <div class="table-responsive"><table class="aq-tabla tarjetas"><thead><tr><th>FP</th><th>Proyecto</th><th>Cliente</th><th class="num">Costo de material</th><th class="acciones">Detalle</th></tr></thead><tbody>
+                {% for codigo, costo in por_fp %}{% set p = proyectos.get(codigo) %}
+                <tr data-texto="{{ (codigo ~ ' ' ~ (p.name if p else '') ~ ' ' ~ (p.client or '' if p else ''))|lower }}"><td data-t="FP">{{ aq.fp(codigo) }}</td><td class="principal" data-t="Proyecto">{{ p.name if p else '—' }}</td><td data-t="Cliente">{{ (p.client if p else '') or '—' }}</td>
+                    <td class="num fw-bold" data-t="Costo de material">${{ '{:,.2f}'.format(costo) }}</td><td class="acciones"><a class="aq-icono" href="{{ url_for('costeo.reporte', fp=codigo) }}" title="Ver materiales" aria-label="Ver materiales de la FP {{ codigo }}"><i class="fas fa-eye"></i></a></td></tr>
+                {% else %}<tr><td colspan="5" class="ancha text-center">Todavía no hay material entregado a una FP.</td></tr>{% endfor %}
+            </tbody></table></div>
+            {% endif %}
+        </div>
+    </div>
+    <p class="chico mt-3">Las salidas consumen primero las capas más antiguas (FIFO) y las devoluciones recuperan el costo de la salida más reciente de la misma FP (LIFO). Los costos no incluyen IVA ni traslado. Los movimientos anteriores al costeo conservan el costo que tenían.</p>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+    const raiz = document.getElementById('costeo'), ORIGEN = { inicial: 'Existencia inicial', compra: 'Orden de compra', entrada: 'Entrada', ajuste: 'Ajuste', retorno: 'Devolución de más', devolucion: 'Devolución', produccion: 'Producción', conciliacion: 'Conciliación', faltante: 'Existencia negativa' };
+    const mostrar = h => { raiz.querySelectorAll('[data-hoja]').forEach(b => b.classList.toggle('activa', b.dataset.hoja === h)); raiz.querySelectorAll('[data-panel]').forEach(p => { p.hidden = p.dataset.panel !== h; }); };
+    document.getElementById('hojas').onclick = e => { const b = e.target.closest('[data-hoja]'); if (b) mostrar(b.dataset.hoja); };
+    if (location.hash === '#fps') mostrar('fps');
+    document.getElementById('filtro').oninput = e => { const q = e.target.value.trim().toLowerCase(); raiz.querySelectorAll('[data-texto]').forEach(f => { f.hidden = !!q && !f.dataset.texto.includes(q); }); };
+    raiz.addEventListener('click', e => {
+        const b = e.target.closest('[data-capas]'); if (!b) return;
+        AD.ocupado(b, async () => {
+            const d = await AD.get(`/api/costeo/materiales/${b.dataset.capas}/capas`);
+            AD.ventana({ titulo: `Capas de ${AD.esc(d.material)}`, ancho: 'modal-lg', cuerpo: `<p>Existencia: <strong>${AD.cant(d.stock, d.unit)}</strong> · Valor: <strong>${AD.pesos(d.value)}</strong></p><div class="aq-scroll"><table class="aq-tabla"><thead><tr><th>Entró</th><th>Origen</th><th class="num">Antigüedad</th><th class="num">Entrada</th><th class="num">Queda</th><th class="num">Costo</th><th class="num">Valor</th></tr></thead><tbody>${d.layers.map(c => `<tr><td>${AD.esc(c.created_at)}</td><td>${AD.esc(ORIGEN[c.origin] || c.origin)}</td><td class="num">${c.age_days} días</td><td class="num">${AD.num(c.quantity_in, 4)}</td><td class="num">${AD.num(c.quantity_remaining, 4)}</td><td class="num">${AD.costo(c.unit_cost)}</td><td class="num">${AD.pesos(c.value)}</td></tr>`).join('')}</tbody></table></div>` });
+        });
+    });
+    const c = document.getElementById('conciliar');
+    if (c) c.onclick = () => AD.ocupado(c, async () => { const d = await AD.enviar('/api/costeo/conciliar', {}); AD.aviso(d.message); if (d.reconciled.length) setTimeout(() => location.reload(), 900); });
+})();
+</script>
+{% endblock %}
