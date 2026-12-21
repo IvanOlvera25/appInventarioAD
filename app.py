@@ -1343,8 +1343,21 @@ def _hydrate_local_from_remote(local_material, remote_row):
         local_material.updated_at = now_mx()
 
     return cambios
+# AD17_Materiales tiene su propia numeración: su material 438 no es el 438 del
+# almacén. Empatar por número le cambió el nombre, la unidad y la categoría a 598
+# materiales el 21/12/2026. Hasta que exista una equivalencia confiable entre los
+# dos catálogos, nada se copia en ningún sentido.
+CATALOGO_REMOTO_ACTIVO = False
+CATALOGO_DESACTIVADO = {
+    'success': False, 'synced': 0, 'updated': 0, 'skipped': 0, 'created': 0, 'total': 0, 'errors': [],
+    'error': 'La sincronización con AD17_Materiales está desactivada: ese catálogo usa otra numeración que el almacén.',
+}
+
+
 def sync_materials_from_remote():
     """Sincronizar materiales desde la base de datos remota con logging mejorado"""
+    if not CATALOGO_REMOTO_ACTIVO:
+        return dict(CATALOGO_DESACTIVADO)
     try:
         app.logger.info("🔄 Iniciando sincronización de materiales...")
 
@@ -1467,6 +1480,8 @@ def get_remote_units_for_select():
 
 def sync_minmax_from_remote():
     """Sincronizar valores mínimo y máximo desde registro_materiales remoto"""
+    if not CATALOGO_REMOTO_ACTIVO:
+        return dict(CATALOGO_DESACTIVADO)
     try:
         app.logger.info("🔄 Iniciando sincronización de mínimos y máximos...")
 
@@ -1546,6 +1561,8 @@ def sync_minmax_from_remote():
 
 def write_minmax_to_remote():
     """Escribir valores min/max locales a las tablas Minimos y Maximos de la BD remota"""
+    if not CATALOGO_REMOTO_ACTIVO:
+        return dict(CATALOGO_DESACTIVADO)
     try:
         app.logger.info("📤 Iniciando escritura de min/max a BD remota...")
 
@@ -1662,6 +1679,8 @@ def write_materials_to_remote():
     Solo actualizamos nombre y descripción de materiales existentes.
     Para crear nuevos materiales, se requiere acceso a las tablas de catálogo.
     """
+    if not CATALOGO_REMOTO_ACTIVO:
+        return dict(CATALOGO_DESACTIVADO)
     try:
         app.logger.info("📤 Iniciando escritura de materiales a BD remota...")
 
@@ -2029,6 +2048,8 @@ def ensure_catalog_fresh(forzar=False):
     Devuelve un dict con lo que hizo. Nunca lanza: si la base remota no
     responde, la app sigue sirviendo lo que ya tiene.
     """
+    if not CATALOGO_REMOTO_ACTIVO:
+        return {'revisado': False, 'motivo': 'sincronización con AD17_Materiales desactivada'}
     if forzar:
         _catalog_lock.acquire()
     else:
